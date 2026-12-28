@@ -328,10 +328,13 @@ def _stdin_hook(kernel_id: str, request_id: str, pending_input: PendingInput, ms
     header["date"] = (
         header["date"] if isinstance(header["date"], str) else header["date"].isoformat()
     )
-    pending_input.request_id = request_id
-    pending_input.content = InputDescription(
-        parent_header=header, input_request=InputRequest(**msg["content"])
+    # Some kernels send more: IJulia has a `status`.
+    content = msg["content"]
+    asked = InputRequest(
+        prompt=str(content.get("prompt", "")), password=bool(content.get("password", False))
     )
+    pending_input.request_id = request_id
+    pending_input.content = InputDescription(parent_header=header, input_request=asked)
 
 
 def _get_error(outputs):

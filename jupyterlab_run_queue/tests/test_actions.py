@@ -11,8 +11,10 @@ from jupyterlab_run_queue.actions import (
     _execute_interactive,
     _execute_snippet,
     _output_hook,
+    _stdin_hook,
     _StreamState,
 )
+from jupyterlab_run_queue.models import InputRequest, PendingInput
 
 
 def _stream_message(text: str, name: str = "stdout") -> dict:
@@ -586,3 +588,15 @@ async def test_an_output_is_replaced_in_place(make_shared_cell) -> None:
 
     assert shared_cell.outputs() == [stream, new]
     assert handle.gone() is False
+
+
+def test_an_input_request_may_hold_more_than_expected() -> None:
+    """IJulia adds a `status`."""
+    pending = PendingInput()
+    content = {"status": "ok", "prompt": "stdin> ", "password": False}
+    header = {"msg_id": "m", "date": "2026-01-01T00:00:00Z"}
+
+    _stdin_hook("kernel", "request", pending, {"header": header, "content": content})
+
+    assert pending.is_pending()
+    assert pending.content.input_request == InputRequest(prompt="stdin> ", password=False)
