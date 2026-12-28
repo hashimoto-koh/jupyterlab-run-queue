@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### JupyterLab Run Queue
+
+- Forked from `jupyter-server-nbmodel` 0.3.0 and renamed; see [UPSTREAM.md](UPSTREAM.md), and
+  the README for what changes in an existing configuration.
+- `jupyter-server-fileid` is a dependency, so that a room follows its notebook when it is
+  renamed. The server log says when it is not enabled.
+- The other extensions that execute cells are disabled in JupyterLab, or named together with the
+  command that disables them. Beside an enabled `jupyter_server_nbmodel`, this extension stays
+  inactive.
+
 ### Enhancements made
 
 - Loro collaboration backend, the default. The extension hosts the notebook rooms itself

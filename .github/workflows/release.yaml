@@ -6,10 +6,10 @@
 
 name: Release
 
+# By hand only, run on a tag: this fork publishes nothing by itself, and its
+# trusted publishers are not registered on PyPI and npm yet.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref }}

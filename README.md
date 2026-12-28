@@ -1,58 +1,20 @@
-<a href="https://datalayer.ai"><img alt="Datalayer" src="https://assets.datalayer.tech/datalayer-25.svg" height="22"/></a>
+# JupyterLab Run Queue
 
-[![Become a Sponsor](https://img.shields.io/static/v1?label=Become%20a%20Sponsor&message=%E2%9D%A4&logo=GitHub&style=flat&color=1ABC9C)](https://github.com/sponsors/datalayer)
-[![Github Actions Status](https://github.com/datalayer/jupyter-server-nbmodel/workflows/Build/badge.svg)](https://github.com/datalayer/jupyter-server-nbmodel/actions/workflows/build.yaml)
+Runs the cells of a notebook on the Jupyter server: a reload, a closed laptop or a
+dropped connection does not stop them, and their outputs are in the notebook when you
+come back.
 
-[![PyPI - Version](https://img.shields.io/pypi/v/jupyterlab-run-queue?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/jupyterlab-run-queue) [![Total PyPI downloads](https://img.shields.io/pepy/dt/jupyterlab-run-queue?style=for-the-badge&logo=python&logoColor=white)](https://pepy.tech/project/jupyterlab-run-queue) [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue?style=for-the-badge&logo=open-source-initiative&logoColor=white)](https://opensource.org/licenses/BSD-3-Clause)
+> **Status: in development, not released.** The package is on neither PyPI nor npm. The
+> panel that shows the queue, and removes cells from it, is not there yet.
 
-# 🪐 📄 JupyterLab Run Queue
+JupyterLab Run Queue is a fork of
+[`jupyter-server-nbmodel`](https://github.com/datalayer/jupyter-server-nbmodel) by
+Datalayer. It is maintained separately, and not endorsed by Datalayer.
+[UPSTREAM.md](UPSTREAM.md) records the revisions and the licenses.
 
-[![Built and maintained by Datalayer](https://img.shields.io/badge/Built%20and%20maintained%20by-Datalayer%20%C2%B7%20datalayer.ai-1ABC9C?style=for-the-badge&logo=jupyter&logoColor=white&labelColor=0E7C6B)](https://datalayer.ai)
-
-**Stop losing your outputs to session timeouts or network loss.**
-
-Your cells run on the server, so a reload, a closed laptop or a dropped connection no longer
-costs you an execution — and the outputs are still there when you come back.
-
-📖 [Documentation](https://jupyter-server-nbmodel.datalayer.tech) &nbsp;·&nbsp; 🔀 [Output reconciliation](https://jupyter-server-nbmodel.datalayer.tech/output-reconciliation) &nbsp;·&nbsp; 💬 [Community](https://jupyter-server-nbmodel.datalayer.tech/community)
-
-- **⚡ Durable execution** — a cell keeps running with no browser connected to it.
-- **🖥️ Terminal-faithful outputs** — progress bars overwrite their line, as they should.
-- **🤖 Agent ready** — a REST API to run cells and read outputs, so an agent works
-  from the same Notebook you do.
-
-[![HOT NEWS](https://img.shields.io/badge/%F0%9F%94%A5%20HOT%20NEWS-Managed%20MCP%20is%20live-E74C3C?style=for-the-badge&labelColor=922B21)](https://datalayer.ai)
-
-**Your agent can now reach these Notebooks without running anything.** The Managed
-Jupyter MCP Server, operated by Datalayer, is at **`https://mcp.datalayer.run/mcp`** — durable execution included, so a cell keeps running after the agent disconnects.
-
-→ [**Managed Jupyter MCP Server**](https://datalayer.ai)
-
-[![Claude Code plugin](https://img.shields.io/badge/%F0%9F%A4%96%20Claude%20Code-plugin%20available-8E44AD?style=for-the-badge&labelColor=5B2C6F)](https://github.com/datalayer/jupyter-mcp-server/tree/main/extensions/claude-plugin)
- 
-Claude Code connects with one command through
-the [Datalayer plugin](https://github.com/datalayer/jupyter-mcp-server/tree/main/extensions/claude-plugin).
-
-→ [**Datalayer plugin for Claude Code**](https://github.com/datalayer/jupyter-mcp-server/tree/main/extensions/claude-plugin)
-
----
-
-**Free and open source, BSD 3-Clause** — install it in your own Jupyter, no account needed.
-Built and maintained by [**Datalayer**](https://datalayer.ai), where the same durable execution powers always-on Notebooks that humans and AI agents work in together.
-
-[![Install from PyPI](https://img.shields.io/badge/pip%20install-jupyterlab__run__queue-306998?style=for-the-badge&logo=python&logoColor=white&labelColor=1E4064)](https://pypi.org/project/jupyterlab-run-queue) [![Discover Datalayer](https://img.shields.io/badge/%E2%86%92%20Discover%20Datalayer-datalayer.ai-1ABC9C?style=for-the-badge&labelColor=0E7C6B)](https://datalayer.ai)
-
-<p align="center">
-  <img src="https://assets.datalayer.tech/jupyter-server-nbmodel/nbmodel.gif" alt="JupyterLab Run Queue Demo" width="800"/>
-  <br>
-  <em>Side-by-side comparison: Without jupyterlab_run_queue (left), notebook execution stops when reloading the page; with jupyterlab_run_queue (right), execution continues uninterrupted even after reload.</em>
-</p>
-
-A Jupyter Server extension to execute code from the server-side Nbmodel to keep your sessions and outputs active.
-
-This extension is composed of a Python package named `jupyterlab_run_queue`
-for the server extension and a NPM package named `jupyterlab-run-queue`
-for the frontend extension. After installing the extension, run the snippet below in JupyterLab to try it.
+It is one Python package, `jupyterlab-run-queue`, that holds the server extension
+(`jupyterlab_run_queue`) and the JupyterLab extension (`jupyterlab-run-queue`). Run the
+snippet below in JupyterLab, reload the page, and the numbers go on.
 
 ```py
 import time
@@ -88,23 +50,53 @@ for i in tqdm(range(100)):
 - Jupyter Server `>=2.0.1,<3`.
 - JupyterLab or Jupyter Notebook 7.
 - Nothing else for live output sync: the extension hosts the shared notebooks itself, in
-  [Loro](https://loro.dev) rooms. `jupyter-server-fileid` is used when it is installed, so
-  that a room follows its notebook when it is renamed.
+  [Loro](https://loro.dev) rooms. `jupyter-server-fileid`, installed with this package,
+  lets a room follow its notebook when it is renamed.
 - With the Yjs backend (see below): `jupyter-collaboration`.
 
 ## Install
 
-To install the extension for use in JupyterLab or Notebook 7, execute:
+From a checkout, with Node.js installed:
 
 ```bash
-pip install "jupyterlab_run_queue[lab]"
+pip install ".[lab]"
 ```
 
-For API-only use:
+For API-only use, `pip install .` is enough.
+
+### Beside other extensions
+
+Only one extension can execute the cells. Installing this one disables the JupyterLab
+extensions of `jupyter-server-nbmodel` and `jupyterlab-cell-queue`, and JupyterLab's own
+cell executors. If one of them was enabled again, JupyterLab names it and the command that
+disables it.
+
+The server extension of `jupyter-server-nbmodel` has to be disabled by hand. While it is
+enabled this extension stays inactive: notebooks open as they do in JupyterLab, and running
+a cell shows this command instead.
 
 ```bash
-pip install jupyterlab_run_queue
+jupyter server extension disable jupyter_server_nbmodel
 ```
+
+Uninstalling this package gives JupyterLab its own executor back.
+
+### Coming from jupyter-server-nbmodel
+
+- Configuration: `c.Extension.…` is now `c.RunQueueApp.…`, and
+  `JUPYTER_SERVER_NBMODEL_COLLABORATION_BACKEND` is now
+  `JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND`. The old names are not read.
+- The JupyterLab setting `outputRecovery` has to be turned on again.
+- The old Loro snapshots, in the `nbmodel_loro` directory of Jupyter's data directory, are
+  neither read nor deleted: a room starts again from its `.ipynb` file. Save the notebooks,
+  stop the server and close the JupyterLab pages before switching.
+- A `jupyter_server_nbmodel` entry left in the metadata of a cell is ignored.
+
+### Renamed and replaced notebooks
+
+A notebook is known by its file id. The id follows a rename made in JupyterLab. A file
+overwritten in place, by a tool that writes into the same inode, keeps the id: it is taken
+for the same notebook, and the changes are merged into the open room.
 
 ## Collaboration backend: Loro or Yjs
 
@@ -113,7 +105,7 @@ The notebook a cell writes its outputs into is a shared document. Two backends h
 | | `loro` (default) | `yjs` |
 | --- | --- | --- |
 | Rooms hosted by | this extension | `jupyter-collaboration` (`jupyter_server_ydoc`), which must be installed |
-| Install | `pip install jupyterlab_run_queue` | `pip install "jupyterlab_run_queue[yjs]"` |
+| Install | `pip install .` | `pip install ".[yjs]"` |
 | Room of a notebook | `PUT /api/loro/session/{path}` | `PUT /api/collaboration/session/{path}` |
 | WebSocket | `/api/loro/ws/notebook/{roomId}` | `/api/collaboration/room/{format}:{type}:{fileId}` |
 

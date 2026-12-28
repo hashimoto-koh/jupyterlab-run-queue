@@ -1,12 +1,16 @@
 # Making a new release of jupyterlab_run_queue
 
+> This fork has not been released. The trusted publishers described below are not registered,
+> and `release.yaml` runs by hand only (**Run workflow**, on the tag). Pushing a tag publishes
+> nothing.
+
 ## Automated release (tags)
 
-A pushed tag `vX.Y.Z` publishes `jupyterlab_run_queue` to PyPI and `jupyterlab-run-queue` to npm, and creates the GitHub release, through [`.github/workflows/release.yaml`](.github/workflows/release.yaml). No token is stored: both registries trust that workflow (trusted publishing, OIDC).
+Run on a tag `vX.Y.Z`, the release workflow publishes `jupyterlab_run_queue` to PyPI and `jupyterlab-run-queue` to npm, and creates the GitHub release: [`.github/workflows/release.yaml`](.github/workflows/release.yaml). No token is stored: both registries trust that workflow (trusted publishing, OIDC).
 
 1. Bump the version to `X.Y.Z` in `package.json`, the single source: `hatch-nodejs-version` gives it to the Python package and writes `jupyterlab_run_queue/_version.py` at build time. That file is generated and not committed.
 2. Add the release's entry to `CHANGELOG.md`, open a pull request with both, and merge it.
-3. Tag the merge commit on `main` and push the tag. The tag must carry the `v`: `release.yaml` triggers on `v*` only, and a bare tag publishes nothing.
+3. Tag the merge commit on `main` and push the tag. The tag must carry the `v` of the version. Then run `release.yaml` on it.
 
    ```bash
    git switch main && git pull
@@ -27,8 +31,8 @@ The pypi and npm jobs run independently: if one fails, the other still publishes
 
 One-time setup, done once per registry:
 
-- **PyPI**: on `https://pypi.org/manage/project/jupyterlab-run-queue/settings/publishing/`, a GitHub trusted publisher with owner `datalayer`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `pypi`.
-- **npm**: in the settings of `jupyterlab-run-queue` on npmjs.com, under _Trusted Publisher_, GitHub Actions with organization `datalayer`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `npm`.
+- **PyPI**: on `https://pypi.org/manage/project/jupyterlab-run-queue/settings/publishing/`, a GitHub trusted publisher with owner `hashimoto-koh`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `pypi`.
+- **npm**: in the settings of `jupyterlab-run-queue` on npmjs.com, under _Trusted Publisher_, GitHub Actions with user `hashimoto-koh`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `npm`.
 
 Renaming the workflow file or an environment breaks the release: the registries refuse the OIDC token until they are pointed at the new name.
 
