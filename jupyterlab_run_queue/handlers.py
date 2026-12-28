@@ -12,39 +12,38 @@ from http import HTTPStatus
 from pathlib import Path
 
 import tornado
+from jupyter_server.auth.decorator import authorized
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.extension.handler import ExtensionHandlerMixin
 
-from jupyterlab_run_queue.execution_stack import ExecutionStack
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.queue_handlers import (
+    READ,
+    QueueAPIHandler,
+    answers_queue_errors,
+    invalid,
+)
+from jupyterlab_run_queue.run_queue import QueueError
 
 
-class ExecuteHandler(ExtensionHandlerMixin, APIHandler):
+class ExecuteHandler(QueueAPIHandler):
     """Handle request for snippet execution."""
 
-    def initialize(
-        self,
-        name: str,
-        execution_stack: ExecutionStack,
-        *args: t.Any,
-        **kwargs: t.Any,
-    ) -> None:
-        super().initialize(name, *args, **kwargs)
-        self._execution_stack = execution_stack
-
     @tornado.web.authenticated
-    def get(self, kernel_id: str) -> None:
+    async def get(self, kernel_id: str) -> None:
         """Return active executions for the kernel without consuming them."""
+        await self.require(READ)
         self.finish(
             json.dumps(
                 {
                     "kernel_id": kernel_id,
-                    "requests": self._execution_stack.pending(kernel_id),
+                    "requests": self._stack.pending(kernel_id),
                 }
             )
         )
 
     @tornado.web.authenticated
+    @answers_queue_errors
     async def post(self, kernel_id: str) -> None:
         """
         Execute a code snippet within the kernel
@@ -58,33 +57,23 @@ class ExecuteHandler(ExtensionHandlerMixin, APIHandler):
                 document_id (str): Realtime collaboration document unique identifier
                 cell_id (str): to-execute cell identifier
         """
+        await self.require((("execute", "kernels"),))
         body = self.get_json_body()
+        if not isinstance(body, dict) or not isinstance(body.get("code"), str):
+            raise invalid("'code' is missing or not valid.")
+        if body.get("server") is not None:
+            raise invalid("Only the kernels of this server can run code.")
+        snippet = body["code"]
+        metadata = body.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise invalid("'metadata' must be a JSON object.")
 
-        snippet = body.get("code")
-        metadata = body.get("metadata", {})
-        remote_server = body.get("server")
-
-        if remote_server is not None:
-            if (
-                not isinstance(remote_server, dict)
-                or not isinstance(remote_server.get("url"), str)
-                or not remote_server["url"].startswith(("http://", "https://"))
-            ):
-                raise tornado.web.HTTPError(
-                    status_code=HTTPStatus.BAD_REQUEST,
-                    reason="Invalid remote Jupyter server connection.",
-                )
-            token = remote_server.get("token")
-            if token is not None and not isinstance(token, str):
-                raise tornado.web.HTTPError(
-                    status_code=HTTPStatus.BAD_REQUEST,
-                    reason="Invalid remote Jupyter server token.",
-                )
-        elif kernel_id not in self.kernel_manager:
+        if kernel_id not in self.kernel_manager:
             msg = f"Unknown kernel with id: {kernel_id}"
             get_logger().error(msg)
             raise tornado.web.HTTPError(status_code=HTTPStatus.NOT_FOUND, reason=msg)
-        uid = self._execution_stack.put(kernel_id, snippet, metadata, remote_server=remote_server)
+        document_id = await self._document(kernel_id, metadata)
+        uid = self._stack.put(kernel_id, snippet, metadata, document_id)
         location = f"/api/kernels/{kernel_id}/requests/{uid}"
         self.set_status(HTTPStatus.ACCEPTED)
         self.set_header("Location", location)
@@ -107,17 +96,35 @@ class ExecuteHandler(ExtensionHandlerMixin, APIHandler):
             )
         )
 
+    async def _document(self, kernel_id: str, metadata: dict[str, t.Any]) -> str | None:
+        """The document the outputs go to, once the user may write there.
 
-class InputHandler(ExtensionHandlerMixin, APIHandler):
+        A client names it by an id, which may be from before a server restart,
+        and by a path. A kernel with sessions only runs the notebooks of those.
+        """
+        named, path = metadata.get("document_id"), metadata.get("document_path")
+        if not isinstance(named, str):
+            named = None
+        if not isinstance(path, str):
+            path = None
+        if not named and not path:
+            return None
+        await self.require((("write", "contents"),))
+        document_id = self._documents.normalize(named) if named else None
+        if path and (document_id is None or self._documents.path_of(document_id) is None):
+            document_id = self._documents.id_of(path) or document_id
+        if document_id is not None:
+            paths = await self._documents.kernel_paths(kernel_id)
+            if paths and self._documents.path_of(document_id) not in paths:
+                raise QueueError(404, "not_attached", "The document does not run on this kernel.")
+        return document_id
+
+
+class InputHandler(QueueAPIHandler):
     """Handle request for input reply."""
 
-    def initialize(
-        self, name: str, execution_stack: ExecutionStack, *args: t.Any, **kwargs: t.Any
-    ) -> None:
-        super().initialize(name, *args, **kwargs)
-        self._stack = execution_stack
-
     @tornado.web.authenticated
+    @answers_queue_errors
     async def post(self, kernel_id: str) -> None:
         """
         Send an input value to kernel ``kernel_id``.
@@ -128,29 +135,30 @@ class InputHandler(ExtensionHandlerMixin, APIHandler):
         Json Body Required:
             input (str): Input value
         """
-        if kernel_id not in self.kernel_manager and not self._stack.is_remote(kernel_id):
+        await self.require((("execute", "kernels"),))
+        if kernel_id not in self.kernel_manager:
             msg = f"Unknown kernel with id: {kernel_id}"
             get_logger().error(msg)
             raise tornado.web.HTTPError(status_code=HTTPStatus.NOT_FOUND, reason=msg)
 
         body = self.get_json_body()
-
-        await self._stack.send_input(kernel_id, body["input"])
+        # An empty string is an answer.
+        value = body.get("input") if isinstance(body, dict) else None
+        if not isinstance(value, str):
+            raise invalid("'input' is missing or not valid.")
+        running = self._stack.queue(kernel_id).running
+        if running is not None and running.document_id is not None:
+            await self.require((("write", "contents"),))
+        await self._stack.send_input(kernel_id, value)
 
         self.set_status(HTTPStatus.CREATED)
 
 
-class RequestHandler(ExtensionHandlerMixin, APIHandler):
+class RequestHandler(QueueAPIHandler):
     """Handler for /api/kernels/<kernel_id>/requests/<request_id>"""
 
-    def initialize(
-        self, name: str, execution_stack: ExecutionStack, *args: t.Any, **kwargs: t.Any
-    ) -> None:
-        super().initialize(name, *args, **kwargs)
-        self._stack = execution_stack
-
     @tornado.web.authenticated
-    def get(self, kernel_id: str, request_id: str) -> None:
+    async def get(self, kernel_id: str, request_id: str) -> None:
         """`GET /api/kernels/<kernel_id>/requests/<request_id>` Returns the request ``uid`` status.
 
         Status are:
@@ -160,6 +168,8 @@ class RequestHandler(ExtensionHandlerMixin, APIHandler):
         * 300: Request has a pending input
         * 500: Request ends with errors
 
+        The result can be read again.
+
         Args:
             kernel_id: Kernel identifier
             request_id: Request identifier
@@ -167,43 +177,30 @@ class RequestHandler(ExtensionHandlerMixin, APIHandler):
         Raises:
             404 if request ``request_id`` for ``kernel_id`` does not exist
         """
+        await self.require(READ)
         try:
             r = self._stack.get(kernel_id, request_id)
         except ValueError as err:
             raise tornado.web.HTTPError(404, reason=str(err)) from err
+        if "error" in r:
+            self.set_status(500)
+        elif "input_request" in r:
+            self.set_status(300)
+            self.set_header("Location", f"/api/kernels/{kernel_id}/input")
+            self.set_header("Access-Control-Expose-Headers", "Location")
+        elif r["pending"]:
+            self.set_status(202)
         else:
-            if r is None:
-                self.set_status(202)
-                self.finish("{}")
-            else:
-                if "error" in r:
-                    self.set_status(500)
-                    self.log.debug(f"{r}")
-                elif "input_request" in r:
-                    self.set_status(300)
-                    self.set_header("Location", f"/api/kernels/{kernel_id}/input")
-                    self.set_header("Access-Control-Expose-Headers", "Location")
-                elif r.get("pending") is True:
-                    self.set_status(202)
-                else:
-                    self.set_status(200)
-                self.finish(json.dumps(r))
+            self.set_status(200)
+        self.finish(json.dumps(r))
 
     @tornado.web.authenticated
+    @answers_queue_errors
     async def delete(self, kernel_id: str, request_id: str) -> None:
-        """`DELETE /api/kernels/<kernel_id>/requests/<request_id>` cancels a run.
+        """`DELETE /api/kernels/<kernel_id>/requests/<request_id>` takes a request out of the queue.
 
-        Interrupts the cell running in ``kernel_id`` — the run the caller was
-        waiting on under ``request_id`` — so a cancelled wait also stops the
-        work rather than leaving it running with its outputs still landing in
-        the document. The interrupted request's terminal result is recorded by
-        the runtime, so a later GET of the same request ends with an error
-        instead of staying pending.
-
-        A request still queued is taken out of the queue instead, without
-        interrupting the cell running ahead of it. A running request the
-        interrupt has not ended within ``cancel_grace_period`` seconds is
-        abandoned. Either way the request has ended when this answers 204.
+        Only while it waits. A request that runs is refused, and nothing is
+        interrupted: `POST /api/kernels/<kernel_id>/interrupt` does that.
 
         Args:
             kernel_id: Kernel identifier
@@ -211,18 +208,19 @@ class RequestHandler(ExtensionHandlerMixin, APIHandler):
 
         Raises:
             404 if request ``request_id`` for ``kernel_id`` does not exist
-            501 if ``kernel_id`` is a remote kernel that cannot be interrupted
+            409 if it runs, or ended otherwise than by being taken out
         """
-        try:
-            await self._stack.cancel_request(kernel_id, request_id)
-        except ValueError as err:
-            raise tornado.web.HTTPError(HTTPStatus.NOT_FOUND, reason=str(err)) from err
-        except NotImplementedError as err:
-            raise tornado.web.HTTPError(
-                HTTPStatus.NOT_IMPLEMENTED, reason=str(err)
-            ) from err
+        await self.require((("execute", "kernels"),))
+        request = self._stack.request(request_id)
+        if request is not None and request.document_id is not None:
+            await self.require((("write", "contents"),))
+        if request is None or request.kernel_id != kernel_id:
+            msg = f"Execution request {request_id} for kernel {kernel_id} does not exists."
+            raise tornado.web.HTTPError(HTTPStatus.NOT_FOUND, reason=msg)
+        self._stack.remove(self._stack.queue(kernel_id), request.document_id, request_id)
         self.set_status(HTTPStatus.NO_CONTENT)
         self.finish()
+
 
 # ---------------------------------------------------------------------------
 # The "Recover the outputs over HTTP" switch.
@@ -293,7 +291,10 @@ def _read_user_settings() -> dict:
 class OutputRecoverySettingHandler(ExtensionHandlerMixin, APIHandler):
     """Read and flip the *Recover the outputs over HTTP* option."""
 
+    auth_resource = "config"
+
     @tornado.web.authenticated
+    @authorized
     def get(self) -> None:
         settings = _read_user_settings()
         value = settings.get(OUTPUT_RECOVERY_KEY, OUTPUT_RECOVERY_DEFAULT)
@@ -304,6 +305,7 @@ class OutputRecoverySettingHandler(ExtensionHandlerMixin, APIHandler):
         self.finish(json.dumps({OUTPUT_RECOVERY_KEY: value}))
 
     @tornado.web.authenticated
+    @authorized
     def put(self) -> None:
         try:
             body = json.loads(self.request.body or b"{}")

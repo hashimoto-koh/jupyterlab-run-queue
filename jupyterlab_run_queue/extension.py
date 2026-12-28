@@ -13,8 +13,9 @@ from pathlib import Path
 from jupyter_core.paths import jupyter_data_dir
 from jupyter_server.extension.application import ExtensionApp
 from jupyter_server.services.kernels.handlers import _kernel_id_regex
-from traitlets import Enum, Float, Unicode, default
+from traitlets import Enum, Float, Int, Unicode, default
 
+from jupyterlab_run_queue.documents import Documents
 from jupyterlab_run_queue.execution_stack import ExecutionStack
 from jupyterlab_run_queue.handlers import (
     ExecuteHandler,
@@ -23,6 +24,7 @@ from jupyterlab_run_queue.handlers import (
     RequestHandler,
 )
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.queue_handlers import queue_routes
 from jupyterlab_run_queue.resolver import BACKEND_LORO, BACKENDS
 
 RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
@@ -116,13 +118,30 @@ class RunQueueApp(ExtensionApp):
         ),
     )
 
-    cancel_grace_period = Float(
-        5,
+    document_timeout = Float(
+        2,
         config=True,
         help=(
-            "Seconds a cancelled running cell has to end after its kernel is interrupted. "
-            "A cell still running then is abandoned: it fails along with the cells queued "
-            "behind it, and the next cell starts over with a new kernel client."
+            "Seconds a queued cell waits for its shared document to open. Past them it runs "
+            "all the same, and its outputs are kept with its result only."
+        ),
+    )
+
+    epoch_lifetime = Float(
+        600,
+        config=True,
+        help=(
+            "Seconds an operation on the queue can be sent again and be answered as it was "
+            "the first time, instead of being done twice."
+        ),
+    )
+
+    max_result_bytes = Int(
+        1_000_000_000,
+        config=True,
+        help=(
+            "Bytes of results kept in memory for each kernel. The oldest ones are forgotten "
+            "first; the notebooks keep their outputs."
         ),
     )
 
@@ -220,24 +239,36 @@ class RunQueueApp(ExtensionApp):
             manager=self.settings["kernel_manager"],
             resolver=resolver,
             execute_reply_timeout=self.execute_reply_timeout,
-            cancel_grace_period=self.cancel_grace_period,
+            document_timeout=self.document_timeout,
+            epoch_lifetime=self.epoch_lifetime,
+            max_result_bytes=self.max_result_bytes,
         )
+        server_settings = self.serverapp.web_app.settings
+        options = {
+            "execution_stack": self._execution_stack,
+            # Looked up at each use: the file id extension may load after this one.
+            "documents": Documents(
+                lambda: server_settings.get("file_id_manager"),
+                lambda: self.serverapp.session_manager,
+            ),
+        }
+        self.handlers.extend(queue_routes(options, _kernel_id_regex))
         self.handlers.extend(
             [
                 (
                     f"/api/kernels/{_kernel_id_regex}/execute",
                     ExecuteHandler,
-                    {"execution_stack": self._execution_stack},
+                    options,
                 ),
                 (
                     f"/api/kernels/{_kernel_id_regex}/input",
                     InputHandler,
-                    {"execution_stack": self._execution_stack},
+                    options,
                 ),
                 (
                     f"/api/kernels/{_kernel_id_regex}/requests/{REQUEST_ID_REGEX}",
                     RequestHandler,
-                    {"execution_stack": self._execution_stack},
+                    options,
                 ),
                 (
                     "/api/run-queue/settings/output-recovery",

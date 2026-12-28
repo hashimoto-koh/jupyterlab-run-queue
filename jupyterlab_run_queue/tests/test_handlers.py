@@ -9,11 +9,8 @@ import re
 
 import nbformat
 import pytest
-from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import NATIVE_KERNEL_NAME
-
-from jupyterlab_run_queue.actions import kernel_worker
-from jupyterlab_run_queue.models import PendingInput
+from tornado.httpclient import HTTPClientError
 
 TEST_TIMEOUT = 15
 
@@ -446,45 +443,44 @@ async def test_post_erroneous_execute(jp_fetch, pending_kernel_is_ready, snippet
     await asyncio.sleep(1)
 
 
-@pytest.mark.asyncio
-async def test_kernel_worker_reports_error(monkeypatch):
-    # Patch _execute_snippet to raise an error
-    async def fake_execute(client, resolver, snippet, metadata, stdin_hook, progress=None, **kwargs):
+@pytest.mark.timeout(TEST_TIMEOUT)
+async def test_kernel_worker_reports_error(jp_fetch, pending_kernel_is_ready, monkeypatch):
+    """What goes wrong on the server ends the request, and the worker carries on."""
+    from jupyterlab_run_queue import execution_stack
+
+    execute_snippet = execution_stack._execute_snippet
+
+    async def fail_once(*args, **kwargs):
+        monkeypatch.setattr(execution_stack, "_execute_snippet", execute_snippet)
         raise RuntimeError("simulated failure")
 
-    monkeypatch.setattr(
-        "jupyterlab_run_queue.actions._execute_snippet",
-        fake_execute,
+    monkeypatch.setattr(execution_stack, "_execute_snippet", fail_once)
+    r = await jp_fetch(
+        "api", "kernels", method="POST", body=json.dumps({"name": NATIVE_KERNEL_NAME})
     )
+    kernel = json.loads(r.body.decode())
+    await pending_kernel_is_ready(kernel["id"])
 
-    queue = asyncio.Queue()
-    results = {}
-    pending_input = PendingInput()
+    async def execute(code):
+        response = await jp_fetch(
+            "api",
+            "kernels",
+            kernel["id"],
+            "execute",
+            method="POST",
+            body=json.dumps({"code": code}),
+        )
+        return response.headers["Location"]
 
-    uid = "test-uid"
-    snippet = "print('won't run')"
-    metadata = {"foo": "bar"}
-    await queue.put((uid, snippet, metadata))
+    failed, after = await execute("print('never sent')"), await execute("1")
 
-    client = AsyncKernelClient()
-    resolver = None
-
-    worker_task = asyncio.create_task(
-        kernel_worker("kernel-id", client, resolver, queue, results, pending_input)
-    )
-
-    await asyncio.sleep(0.05)
-
-    # The worker will hit RuntimeError
-    with pytest.raises(RuntimeError) as excinfo:
-        await worker_task
-
-    assert "simulated failure" in str(excinfo.value)
-
-    assert uid in results, "kernel_worker should have recorded an entry for our uid"
-    assert isinstance(results[uid], dict)
-    assert "error" in results[uid], f"Expected an 'error' key in results[{uid!r}]"
-    assert "simulated failure" in results[uid]["error"]
+    with pytest.raises(HTTPClientError) as error:
+        await _wait_request(jp_fetch, failed)
+    assert error.value.code == 500
+    assert "simulated failure" in json.loads(error.value.response.body)["error"]
+    response = await _wait_request(jp_fetch, after)
+    assert json.loads(response.body)["status"] == "ok"
+    await jp_fetch("api", "kernels", kernel["id"], method="DELETE")
 
 
 @BACKENDS
@@ -612,14 +608,14 @@ async def test_post_input_execute(jp_fetch, pending_kernel_is_ready):
 
 
 @pytest.mark.timeout(TEST_TIMEOUT)
-async def test_cancel_execute_interrupts_the_run(jp_fetch, pending_kernel_is_ready):
-    """DELETE on a pending request interrupts the kernel and ends the run.
+async def test_cancel_execute_leaves_the_interrupt_to_its_own_route(
+    jp_fetch, pending_kernel_is_ready
+):
+    """DELETE on a running request is refused; the kernel's own route interrupts it.
 
-    A cancelled wait must also stop the work: without the interrupt the cell
-    keeps running and its outputs keep landing in the document after the
-    caller has given up. The interrupted cell's reply is an error, which the
-    runtime records as this request's terminal result, so the next poll ends
-    with 500 rather than staying pending — and the kernel is left alive.
+    Upstream interrupted the kernel here. A client that takes a queued request
+    out may find that it has just started: that must not stop a cell nobody
+    asked to interrupt.
     """
     r = await jp_fetch(
         "api", "kernels", method="POST", body=json.dumps({"name": NATIVE_KERNEL_NAME})
@@ -648,8 +644,15 @@ async def test_cancel_execute_interrupts_the_run(jp_fetch, pending_kernel_is_rea
     else:
         raise TimeoutError("Execution never started running.")
 
-    cancel = await jp_fetch(location, method="DELETE")
-    assert cancel.code == 204
+    cancel = await jp_fetch(location, method="DELETE", raise_error=False)
+    assert cancel.code == 409
+    poll = await jp_fetch(location, raise_error=False)
+    assert json.loads(poll.body)["request_status"] == "running"
+
+    interrupt = await jp_fetch(
+        "api", "kernels", kernel["id"], "interrupt", method="POST", body="{}"
+    )
+    assert interrupt.code == 204
 
     # The run ends with an error rather than staying pending or completing.
     for _ in range(int(TEST_TIMEOUT / SLEEP)):

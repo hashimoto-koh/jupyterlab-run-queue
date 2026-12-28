@@ -30,6 +30,9 @@ BACKEND_LORO = "loro"
 BACKEND_YJS = "yjs"
 BACKENDS = (BACKEND_LORO, BACKEND_YJS)
 
+#: What jupyter-collaboration puts before the file id in the id of a notebook room.
+YJS_ROOM_PREFIX = "json:notebook:"
+
 
 class CellHandle(t.Protocol):
     """The code cell an execution writes into.

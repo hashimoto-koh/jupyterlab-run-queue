@@ -6,58 +6,58 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
-import threading
 import typing as t
 import uuid
+from collections import Counter
 from dataclasses import asdict
 
 import jupyter_server
 import jupyter_server.services
 import jupyter_server.services.kernels
 import jupyter_server.services.kernels.kernelmanager
+from jupyter_core.utils import ensure_async
 
-from jupyterlab_run_queue.actions import ExecuteReplyTimeoutError, kernel_worker
+from jupyterlab_run_queue.actions import (
+    ExecuteReplyTimeoutError,
+    _execute_snippet,
+    _stdin_hook,
+)
 from jupyterlab_run_queue.log import get_logger
-from jupyterlab_run_queue.models import PendingInput
+from jupyterlab_run_queue.resolver import BACKEND_YJS, YJS_ROOM_PREFIX
+from jupyterlab_run_queue.run_queue import (
+    CANCELLED,
+    FAILED,
+    LOST,
+    QUEUED,
+    SUCCEEDED,
+    Cell,
+    KernelQueue,
+    QueueError,
+    Request,
+)
 
 if t.TYPE_CHECKING:
     from jupyterlab_run_queue.resolver import DocumentResolver
 
+#: Seconds between two looks at whether a kernel was restarted under a request.
+WATCH_INTERVAL = 0.5
 
-NO_RESULT = object()
+#: Seconds a kernel whose process died is waited for: it may be restarted.
+DEAD_KERNEL_TIMEOUT = 30
 
-# Seconds to wait for a kernel's worker to stop when an execution is abandoned.
-ABANDON_TIMEOUT = 3
+RESTARTED = "The kernel was restarted or shut down."
 
 
-async def _run_in_thread(callback: t.Callable[[], t.Any]) -> t.Any:
-    """Run a blocking callback on a dedicated daemon thread."""
-    result: list[t.Any] = []
-    errors: list[BaseException] = []
-
-    def run() -> None:
-        try:
-            result.append(callback())
-        except BaseException as error:
-            errors.append(error)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    while thread.is_alive():
-        await asyncio.sleep(0.01)
-    thread.join()
-    if errors:
-        raise errors[0]
-    return result[0]
+class _KernelReplacedError(Exception):
+    """The kernel is not the one the request was accepted for."""
 
 
 class ExecutionStack:
-    """Execution request stack.
+    """Runs the requests of the kernels, each kernel's in the order it took them.
 
-    It is keeping track of the execution requests.
-
-    The request result can only be queried once.
+    Every request goes through the `KernelQueue` of its kernel, whichever route
+    it came by, and one worker per kernel sends them one at a time. The results
+    stay available, however often they are read.
     """
 
     def __init__(
@@ -65,42 +65,131 @@ class ExecutionStack:
         manager: jupyter_server.services.kernels.kernelmanager.AsyncMappingKernelManager,
         resolver: DocumentResolver | None,
         execute_reply_timeout: float | None = None,
-        cancel_grace_period: float = 5,
+        document_timeout: float | None = 2,
+        epoch_lifetime: float = 600,
+        max_result_bytes: int = 1_000_000_000,
     ):
         self.__manager = manager
         # Finds the executing cell in the collaboration backend's documents.
         self.__resolver = resolver
         # Seconds to wait for an execute reply once the kernel is idle.
         self.__execute_reply_timeout = execute_reply_timeout
-        # Seconds a cancelled execution has to end after its interrupt.
-        self.__cancel_grace_period = cancel_grace_period
-        # Store execution results per kernelID per execution request ID
-        self.__execution_results: dict[str, dict[str, t.Any]] = {}
-        # Keep request metadata until its result is consumed so every response
-        # can describe the request restored from notebook cell metadata.
-        self.__execution_metadata: dict[str, dict[str, dict | None]] = {}
+        self.__document_timeout = document_timeout
+        self.__epoch_lifetime = epoch_lifetime
+        self.__max_result_bytes = max_result_bytes
         # Cache kernel clients
         self.__kernel_clients: dict[str, t.Any] = {}
-        # Connection information for kernels hosted by a remote Jupyter server.
-        self.__remote_servers: dict[str, dict[str, str | None]] = {}
-        # Store pending input per kernel ID
-        self.__pending_inputs: dict[str, PendingInput] = {}
-        # Store execution request parameters in order per kernel ID
-        self.__tasks: dict[str, asyncio.Queue] = {}
-        # Execution request queue worker per kernel ID
+        # The queue of the current generation of each kernel, and that generation.
+        self.__queues: dict[str, tuple[KernelQueue, tuple[t.Any, t.Any]]] = {}
         self.__workers: dict[str, asyncio.Task] = {}
+        # Every request, oldest first, those of past generations included.
+        self.__requests: dict[str, Request] = {}
+        self.__result_bytes: Counter[str] = Counter()
 
-    def __del__(self):
-        if (
-            len(self.__workers)
-            + len(self.__tasks)
-            + len(self.__kernel_clients)
-            + len(self.__pending_inputs)
+    # -- kernels and their generations
+
+    def _process(self, kernel_id: str) -> tuple[t.Any, t.Any] | None:
+        """What a generation of a kernel is told by: its manager and process.
+
+        None when there is no such kernel, or it is being stopped or restarted.
+        """
+        try:
+            manager = self.__manager.get_kernel(kernel_id)
+        except Exception:
+            return None
+        if getattr(manager, "shutting_down", False) is True:
+            return None
+        provisioner = getattr(manager, "provisioner", None)
+        process = getattr(provisioner, "process", None)
+        return manager, process if process is not None else getattr(provisioner, "pid", None)
+
+    def _is_current(self, queue: KernelQueue) -> bool:
+        """Whether the kernel is still the one of `queue`, as far as can be told at once."""
+        known, process = self.__queues.get(queue.kernel_id, (None, None))
+        if known is not queue or queue.closed is not None:
+            return False
+        now = self._process(queue.kernel_id)
+        return now is not None and now[0] is process[0] and now[1] is process[1]
+
+    def queue(self, kernel_id: str) -> KernelQueue:
+        """The queue of a kernel, a new one if the kernel was restarted.
+
+        Raises:
+            QueueError: there is no such kernel, or it is not up at the moment.
+        """
+        entry = self.__queues.get(kernel_id)
+        if entry is not None:
+            if self._is_current(entry[0]):
+                return entry[0]
+            self._close(entry[0], RESTARTED)
+        if kernel_id not in self.__manager:
+            raise QueueError(404, "unknown_kernel", f"Unknown kernel with id: {kernel_id}")
+        process = self._process(kernel_id)
+        if process is None or (
+            process[1] is None and getattr(self.__manager, "use_pending_kernels", False) is True
         ):
-            get_logger().warning(
-                "Deleting active ExecutionStack. Be sure to call `await ExecutionStack.dispose()`."
-            )
-            self.dispose()
+            raise QueueError(409, "kernel_not_ready", "The kernel is starting or stopping.")
+        queue = KernelQueue(kernel_id, epoch_lifetime=self.__epoch_lifetime, on_end=self._ended)
+        self.__queues[kernel_id] = (queue, process)
+        return queue
+
+    def _close(self, queue: KernelQueue, detail: str) -> None:
+        """End a generation: its requests, its worker and its client."""
+        kernel_id = queue.kernel_id
+        if self.__queues.get(kernel_id, (None,))[0] is not queue:
+            # Closed already: the worker and the client are of the next one.
+            return
+        del self.__queues[kernel_id]
+        queue.close(detail)
+        worker = self.__workers.pop(kernel_id, None)
+        client = self.__kernel_clients.pop(kernel_id, None)
+        if worker is None or worker.done() or worker is asyncio.current_task():
+            self._stop_client(client)
+        else:
+            # The worker lets go of the sockets first.
+            worker.add_done_callback(lambda _: self._stop_client(client))
+            worker.cancel()
+
+    async def _check_kernel(self, queue: KernelQueue) -> None:
+        """Return once the kernel can be sent a request of `queue`.
+
+        A process that died is waited for: it may be about to be replaced.
+
+        Raises:
+            _KernelReplacedError: it is not, or no longer, that kernel.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DEAD_KERNEL_TIMEOUT
+        while self._is_current(queue):
+            manager = self.__manager.get_kernel(queue.kernel_id)
+            # Checked again after the await, and not after anything else.
+            if await ensure_async(manager.is_alive()) and self._is_current(queue):
+                return
+            if loop.time() > deadline:
+                break
+            await asyncio.sleep(0.1)
+        raise _KernelReplacedError
+
+    async def _while_current(self, queue: KernelQueue, work: t.Awaitable[t.Any]) -> t.Any:
+        """Await `work`, and give it up if the kernel is replaced meanwhile.
+
+        A kernel that is gone answers nothing: without this, what waits for it
+        waits forever.
+        """
+        task = asyncio.ensure_future(work)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=WATCH_INTERVAL)
+                if done:
+                    return task.result()
+                if not self._is_current(queue):
+                    raise _KernelReplacedError
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=3)
+
+    # -- clients
 
     def _get_local_client(self, kernel_id: str) -> t.Any:
         """Get or create a client managed by the local Jupyter server.
@@ -133,35 +222,25 @@ class ExecutionStack:
             The client for the given kernel.
         """
         if kernel_id not in self.__kernel_clients:
-            remote_server = self.__remote_servers.get(kernel_id)
-            if remote_server is None:
-                client = self._get_local_client(kernel_id)
-                # A newly connected IOPub SUB socket can otherwise miss the
-                # first execution messages while its subscription propagates.
-                # The readiness handshake also drains startup messages before
-                # the worker submits its first execution request.
+            client = self._get_local_client(kernel_id)
+            # A newly connected IOPub SUB socket can otherwise miss the
+            # first execution messages while its subscription propagates.
+            # The readiness handshake also drains startup messages before
+            # the worker submits its first execution request.
+            try:
                 await client.wait_for_ready()
-            else:
-                from jupyter_kernel_client.manager import KernelHttpManager
-
-                def create_remote_client() -> t.Any:
-                    manager = KernelHttpManager(
-                        server_url=remote_server["url"],
-                        token=remote_server.get("token"),
-                        kernel_id=kernel_id,
-                    )
-                    client = manager.client
-                    client._run_queue_remote = True
-                    client.start_channels()
-                    return client
-
-                self.__kernel_clients[kernel_id] = await _run_in_thread(create_remote_client)
-
+            except BaseException:
+                if self.__kernel_clients.get(kernel_id) is client:
+                    self._drop_client(kernel_id)
+                raise
         return self.__kernel_clients[kernel_id]
 
     def _drop_client(self, kernel_id: str) -> None:
         """Close and forget the cached client of ``kernel_id``, if any."""
-        client = self.__kernel_clients.pop(kernel_id, None)
+        self._stop_client(self.__kernel_clients.pop(kernel_id, None))
+
+    @staticmethod
+    def _stop_client(client: t.Any) -> None:
         if client is not None:
             client.stop_channels()
             # Destroy the ZMQ context to release internal signaling FDs
@@ -171,243 +250,217 @@ class ExecutionStack:
             if getattr(client, "_created_context", False) and client.context:
                 client.context.destroy(linger=0)
 
-    async def _run_worker(self, kernel_id: str) -> None:
-        """Create the kernel client and process its execution queue.
+    # -- the worker
 
-        A client whose execute reply was lost is replaced by a new one, which
-        carries on with the queue.
+    def wake(self, queue: KernelQueue) -> None:
+        """Make sure a worker runs the queued requests.
+
+        A worker ends with the queue empty, and nothing can be queued between
+        its last look and its end: both are in the same turn of the event loop.
         """
-        while True:
+        for request in queue.queued:
+            self.__requests.setdefault(request.request_id, request)
+        worker = self.__workers.get(queue.kernel_id)
+        if queue.queued and (worker is None or worker.done()):
+            self.__workers[queue.kernel_id] = asyncio.create_task(self._run_worker(queue))
+
+    async def _run_worker(self, queue: KernelQueue) -> None:
+        """Send the requests of a queue to its kernel, one at a time, until it is empty."""
+        try:
+            while queue.queued:
+                await self._check_kernel(queue)
+                try:
+                    # Before the claim: a request is removable until then.
+                    client = await self._while_current(queue, self._get_client(queue.kernel_id))
+                except _KernelReplacedError:
+                    raise
+                except Exception as error:
+                    get_logger().error(
+                        "Failed to connect to kernel %s.", queue.kernel_id, exc_info=error
+                    )
+                    queue.fail_queued(str(error))
+                    return
+                request = queue.claim()
+                if request is not None:
+                    await self._run(queue, request, client)
+        except _KernelReplacedError:
+            self._close(queue, RESTARTED)
+
+    async def _run(self, queue: KernelQueue, request: Request, client: t.Any) -> None:
+        """Run the claimed request to its end."""
+        kernel_id = queue.kernel_id
+        # The execution appends to the outputs of the request as they come.
+        progress: dict[str, t.Any] = {"outputs": request.outputs}
+
+        async def before_send() -> None:
+            await self._check_kernel(queue)
+            request.sent = True
+
+        def stdin_hook(msg: dict) -> None:
+            _stdin_hook(kernel_id, request.request_id, queue.pending_input, msg)
+            queue.input_requested(request)
+
+        async def execute() -> dict[str, t.Any]:
             try:
-                client = await self._get_client(kernel_id)
-            except BaseException as error:
-                get_logger().error("Failed to connect to kernel %s.", kernel_id, exc_info=error)
-                queue = self.__tasks[kernel_id]
-                while not queue.empty():
-                    uid, _, _ = queue.get_nowait()
-                    self.__execution_results[kernel_id][uid] = {"error": str(error)}
-                    queue.task_done()
-                return
-            try:
-                await kernel_worker(
-                    kernel_id,
+                return await _execute_snippet(
                     client,
                     self.__resolver,
-                    self.__tasks[kernel_id],
-                    self.__execution_results[kernel_id],
-                    self.__pending_inputs[kernel_id],
+                    request.cell.code,
+                    self._metadata(request),
+                    stdin_hook,
+                    progress,
                     execute_reply_timeout=self.__execute_reply_timeout,
+                    document_timeout=self.__document_timeout,
+                    before_send=before_send,
                 )
-                return
-            except ExecuteReplyTimeoutError:
-                get_logger().warning(
-                    "Reconnecting to kernel %s after a lost execute reply.", kernel_id
-                )
-                self._drop_client(kernel_id)
+            finally:
+                request.document_updated = progress.get("document_updated")
+
+        try:
+            reply = await self._while_current(queue, execute())
+        except _KernelReplacedError:
+            raise
+        except ExecuteReplyTimeoutError as error:
+            # Only this request is lost. The ones behind it did nothing wrong;
+            # they run on a client whose route to the kernel is its own.
+            get_logger().warning("Reconnecting to kernel %s after a lost execute reply.", kernel_id)
+            queue.finish(request, LOST, str(error))
+            self._drop_client(kernel_id)
+        except Exception as error:
+            get_logger().error(
+                "Failed to process execution request %s for kernel %s: %s.",
+                request.request_id,
+                kernel_id,
+                type(error).__name__,
+            )
+            queue.finish(request, LOST if request.sent else CANCELLED, str(error))
+            self._drop_client(kernel_id)
+        else:
+            request.execution_count = reply["execution_count"]
+            queue.finish(request, SUCCEEDED if reply["status"] == "ok" else FAILED)
+
+    def _metadata(self, request: Request) -> dict[str, t.Any]:
+        document_id = request.document_id
+        if (
+            document_id is not None
+            and self.__resolver is not None
+            and self.__resolver.backend == BACKEND_YJS
+        ):
+            document_id = YJS_ROOM_PREFIX + document_id
+        return {
+            "cell_id": request.cell.cell_id,
+            "document_id": document_id,
+            "document_path": request.document_path,
+            "record_timing": request.cell.record_timing,
+            "request_id": request.request_id,
+            "kernel_id": request.kernel_id,
+        }
 
     async def dispose(self) -> None:
         get_logger().debug("Disposing ExecutionStack…")
-        for worker in self.__workers.values():
-            worker.cancel()
-
-        for kernel_id, input_ in self.__pending_inputs.items():
-            if input_.is_pending():
-                await self.send_input(kernel_id, "")
-        self.__pending_inputs.clear()
-        # The workers were just cancelled: that is how they are expected to end.
-        await asyncio.wait_for(
-            asyncio.gather(*self.__workers.values(), return_exceptions=True), timeout=3
-        )
+        workers = [worker for worker in self.__workers.values() if not worker.done()]
+        for queue, _ in list(self.__queues.values()):
+            self._close(queue, "The server is stopping.")
+        if workers:
+            # They were just cancelled: that is how they are expected to end.
+            await asyncio.wait(workers, timeout=3)
         self.__workers.clear()
-
-        await asyncio.wait_for(
-            asyncio.gather(*(q.join() for q in self.__tasks.values())), timeout=3
-        )
-        self.__tasks.clear()
-
         for kernel_id in list(self.__kernel_clients):
             self._drop_client(kernel_id)
-        self.__remote_servers.clear()
-        self.__execution_metadata.clear()
         get_logger().debug("ExecutionStack has been disposed.")
 
-    async def cancel(self, kernel_id: str, timeout: float | None = None) -> None:
-        """Cancel execution for kernel ``kernel_id``.
+    # -- results
 
-        Args:
-            kernel_id : Kernel identifier
-            timeout: Timeout to await for completion in seconds
+    def _ended(self, request: Request) -> None:
+        """Count a result in, and forget the oldest ones of its kernel if they are too many."""
+        kernel_id = request.kernel_id
+        self.__result_bytes[kernel_id] += len(request.outputs)
+        if self.__result_bytes[kernel_id] <= self.__max_result_bytes:
+            return
+        for old in [r for r in self.__requests.values() if r.kernel_id == kernel_id]:
+            if self.__result_bytes[kernel_id] <= self.__max_result_bytes:
+                break
+            if old.terminal and old is not request:
+                del self.__requests[old.request_id]
+                self.__result_bytes[kernel_id] -= len(old.outputs)
 
-        Raises:
-            TimeoutError: if a task is not cancelled in time
-        """
-        # FIXME connect this to kernel lifecycle
-        get_logger().debug(f"Cancel execution for kernel {kernel_id}.")
-        try:
-            worker = self.__workers.pop(kernel_id, None)
-            if worker is not None:
-                worker.cancel()
-                # Not ``wait_for``: it would re-raise the worker's own
-                # CancelledError to the caller.
-                await asyncio.wait({worker}, timeout=timeout)
-                if not worker.done():
-                    msg = f"The execution worker of kernel {kernel_id} did not stop in time."
-                    raise TimeoutError(msg)
-        finally:
-            try:
-                queue = self.__tasks.pop(kernel_id, None)
-                if queue is not None:
-                    await asyncio.wait_for(queue.join(), timeout=timeout)
-            finally:
-                self._drop_client(kernel_id)
-                self.__remote_servers.pop(kernel_id, None)
+    def request(self, request_id: str) -> Request | None:
+        """A request that is queued, running or ended; reading it changes nothing."""
+        return self.__requests.get(request_id)
 
-    async def interrupt(self, kernel_id: str, request_id: str | None = None) -> None:
-        """Interrupt the execution running in ``kernel_id``.
+    def batch(self, document_id: str, batch_id: str) -> list[Request]:
+        """The requests of a batch that are still known."""
+        return [
+            r
+            for r in self.__requests.values()
+            if r.batch_id == batch_id and r.document_id == document_id
+        ]
 
-        Stops the cell currently running — the run a caller was waiting on —
-        while leaving the kernel alive for the next request. The interrupted
-        cell's execute reply comes back as an error, which the worker records
-        as this request's terminal result, so a poll that was pending ends
-        with an error instead of hanging, and the outputs written up to the
-        interrupt stay in the document.
+    def results(self, document_id: str) -> list[Request]:
+        """The ended requests of a document, whatever became of their kernels."""
+        return [r for r in self.__requests.values() if r.terminal and r.document_id == document_id]
 
-        This is a narrower thing than ``cancel``: ``cancel`` tears the kernel's
-        worker and client down, ``interrupt`` signals the kernel and leaves it
-        able to run the next cell.
-
-        Args:
-            kernel_id: Kernel identifier
-            request_id: [optional] the request the caller was waiting on. When
-                given it must be one this stack knows for ``kernel_id``, so
-                cancelling an unknown request is refused rather than
-                interrupting whatever else the kernel happens to be running.
+    def remove(self, queue: KernelQueue, document_id: str | None, request_id: str) -> Request:
+        """Take a request out of the queue; asked again, it answers the same.
 
         Raises:
-            ValueError: if ``request_id`` is given and unknown for ``kernel_id``.
-            NotImplementedError: for a kernel hosted by a remote Jupyter server
-                whose client cannot be interrupted from here.
+            QueueError: it is unknown, or was claimed first. Nothing is interrupted.
         """
-        if request_id is not None and request_id not in self.__execution_results.get(
-            kernel_id, {}
+        request = self.__requests.get(request_id)
+        if (
+            request is not None
+            and request.terminal
+            and request.kernel_id == queue.kernel_id
+            and request.document_id == document_id
         ):
-            raise ValueError(
-                f"Execution request {request_id} for kernel {kernel_id} does not exists."
-            )
+            if request.state == CANCELLED:
+                return request
+            raise QueueError(409, "not_queued", "The request has already ended.")
+        return queue.remove(document_id, request_id)
 
-        if self.is_remote(kernel_id):
-            client = self.__kernel_clients.get(kernel_id)
-            interrupt = getattr(client, "interrupt_kernel", None)
-            if interrupt is None:
-                raise NotImplementedError(
-                    f"Cannot interrupt the remote kernel {kernel_id} from here."
-                )
-            get_logger().info("Interrupting remote kernel %s.", kernel_id)
-            await _run_in_thread(interrupt)
-            return
+    # -- the older routes
 
-        get_logger().info("Interrupting kernel %s.", kernel_id)
-        result = self.__manager.interrupt_kernel(kernel_id)
-        if inspect.isawaitable(result):
-            await result
-
-    async def cancel_request(self, kernel_id: str, request_id: str) -> None:
-        """Cancel the execution request ``request_id`` of ``kernel_id``.
-
-        Whatever the request was doing, it has a terminal result once this
-        returns, so a caller polling it is never left waiting:
-
-        * A queued request is taken out of the queue and failed. The request
-          running ahead of it is left alone.
-        * A running request is interrupted. If it has not ended
-          ``cancel_grace_period`` seconds later — a kernel whose reply was lost
-          is idle, and an idle kernel does not answer an interrupt — it is
-          abandoned: the kernel's worker and client are torn down, failing the
-          requests queued behind it as any failed request does, and the next
-          request starts over with a new client.
+    def put(
+        self,
+        kernel_id: str,
+        snippet: str,
+        metadata: dict | None = None,
+        document_id: str | None = None,
+    ) -> str:
+        """Queue one execution request.
 
         Args:
-            kernel_id: Kernel identifier
-            request_id: Request identifier
-
-        Raises:
-            ValueError: if ``request_id`` is unknown for ``kernel_id``.
-            NotImplementedError: for a kernel hosted by a remote Jupyter server
-                whose client cannot be interrupted from here.
-        """
-        results = self.__execution_results.get(kernel_id, {})
-        if request_id not in results:
-            raise ValueError(
-                f"Execution request {request_id} for kernel {kernel_id} does not exists."
-            )
-
-        if results[request_id] is NO_RESULT and self._dequeue(kernel_id, request_id):
-            get_logger().info("Cancelled queued execution request %s.", request_id)
-            results[request_id] = {"error": "Execution cancelled before it started."}
-            return
-
-        await self.interrupt(kernel_id, request_id)
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.__cancel_grace_period
-        while self._is_pending(kernel_id, request_id) and loop.time() < deadline:
-            await asyncio.sleep(0.05)
-        if not self._is_pending(kernel_id, request_id):
-            return
-
-        get_logger().warning(
-            "Execution request %s did not end %gs after its interrupt; abandoning it.",
-            request_id,
-            self.__cancel_grace_period,
-        )
-        await self.cancel(kernel_id, timeout=ABANDON_TIMEOUT)
-        # Unless the caller already collected the worker's own record of it.
-        if request_id in results:
-            results[request_id] = {
-                "error": (
-                    "Execution cancelled; the kernel did not end it within "
-                    f"{self.__cancel_grace_period:g}s of the interrupt."
-                )
-            }
-
-    def _dequeue(self, kernel_id: str, request_id: str) -> bool:
-        """Take ``request_id`` out of the queue of ``kernel_id``.
-
-        Synchronous on purpose: with no ``await`` between draining the queue
-        and refilling it, the worker cannot take a request in between.
+            kernel_id: Kernel ID
+            snippet: Snippet to be executed
+            metadata: [optional] Snippet metadata
+            document_id: [optional] The document the snippet belongs to
 
         Returns:
-            Whether the request was queued.
+            Request identifier
         """
-        queue = self.__tasks.get(kernel_id)
-        if queue is None:
-            return False
-        items = []
-        while not queue.empty():
-            items.append(queue.get_nowait())
-            # Balance the original put; the kept items are put back below.
-            queue.task_done()
-        for item in items:
-            if item[0] != request_id:
-                queue.put_nowait(item)
-        return queue.qsize() < len(items)
-
-    def _is_pending(self, kernel_id: str, request_id: str) -> bool:
-        """Whether ``request_id`` is still queued or running."""
-        result = self.__execution_results.get(kernel_id, {}).get(request_id)
-        return result is NO_RESULT or (isinstance(result, dict) and result.get("pending") is True)
+        metadata = metadata or {}
+        queue = self.queue(kernel_id)
+        request = queue.add(
+            Cell(
+                code=snippet,
+                cell_id=metadata.get("cell_id"),
+                record_timing=bool(metadata.get("record_timing", False)),
+            ),
+            document_id=document_id,
+            document_path=metadata.get("document_path"),
+        )
+        self.wake(queue)
+        return request.request_id
 
     async def send_input(self, kernel_id: str, value: str) -> None:
-        """Send input ``value`` to the kernel ``kernel_id``.
+        """Send input ``value`` to the kernel ``kernel_id``, which asked for one.
 
-        Args:
-            kernel_id : Kernel identifier
-            value: Input value
+        Raises:
+            QueueError: it did not, or it was answered already.
         """
-        try:
-            client = await self._get_client(kernel_id)
-        except KeyError as e:
-            raise ValueError(f"Unable to find kernel {kernel_id}") from e
+        client = self.__kernel_clients.get(kernel_id)
+        # Taken before anything is awaited: a second answer finds nothing.
+        self.queue(kernel_id).take_input()
 
         # only send stdin reply if there *was not* another request
         # or execution finished while we were reading.
@@ -419,153 +472,53 @@ class ExecutionStack:
             shell_ready = await shell_ready
         if not (stdin_ready or shell_ready):
             client.input(value)
-        # Cleared whichever branch was taken. The request is answered in one
-        # and overtaken in the other — the kernel asked again, or finished —
-        # so in neither is it still pending. Clearing only after sending left
-        # the stack advertising an input nobody would ever answer again: the
-        # caller had been told CREATED, and every later poll kept returning
-        # the same prompt.
-        self.__pending_inputs[kernel_id].clear()
 
-    def is_remote(self, kernel_id: str) -> bool:
-        """Whether ``kernel_id`` is connected through a remote Jupyter server."""
-        return kernel_id in self.__remote_servers
-
-    def get(self, kernel_id: str, uid: str) -> t.Any:
-        """Get the request ``uid`` results, its pending input or None.
+    def get(self, kernel_id: str, uid: str) -> dict[str, t.Any]:
+        """Describe the request ``uid``: its result, its pending input or its progress.
 
         Args:
             kernel_id : Kernel identifier
             uid : Request identifier
 
-        Returns:
-            Any: None if the request is pending else its result or the kernel pending input.
-
         Raises:
             ValueError: If the request ``uid`` does not exists.
         """
-        kernel_results = self.__execution_results.get(kernel_id, {})
-        if uid not in kernel_results:
+        request = self.__requests.get(uid)
+        if request is None or request.kernel_id != kernel_id:
             raise ValueError(f"Execution request {uid} for kernel {kernel_id} does not exists.")
 
-        metadata = self.__execution_metadata.get(kernel_id, {}).get(uid)
-        request_context = {
+        context = {
             "request_id": uid,
             "kernel_id": kernel_id,
             "request_url": f"/api/kernels/{kernel_id}/requests/{uid}",
-            "cell_id": metadata.get("cell_id") if isinstance(metadata, dict) else None,
-            "document_path": (
-                metadata.get("document_path") if isinstance(metadata, dict) else None
-            ),
+            "cell_id": request.cell.cell_id,
+            "document_path": request.document_path,
+            "pending": not request.terminal,
+        }
+        if not request.terminal:
+            entry = self.__queues.get(kernel_id)
+            pending_input = entry[0].pending_input if entry is not None else None
+            if pending_input is not None and pending_input.request_id == uid:
+                return {**asdict(pending_input.content), **context, "request_status": "input"}
+            return {
+                **context,
+                "request_status": "queued" if request.state == QUEUED else "running",
+                "outputs": request.outputs_json(),
+            }
+        context["request_status"] = "complete"
+        if request.state not in (SUCCEEDED, FAILED):
+            return {"error": request.detail or request.state, **context}
+        return {
+            "status": "ok" if request.state == SUCCEEDED else "error",
+            "execution_count": request.execution_count,
+            "outputs": request.outputs_json(),
+            **context,
         }
 
-        if self.__pending_inputs[kernel_id].is_pending():
-            get_logger().info(f"Kernel '{kernel_id}' has a pending input.")
-            # Check the request id is the one matching the appearance of the input
-            # Otherwise another cell still looking for its results may capture the
-            # pending input
-            input_ = self.__pending_inputs[kernel_id]
-            if uid == input_.request_id:
-                return {
-                    **asdict(input_.content),
-                    **request_context,
-                    "pending": True,
-                    "request_status": "input",
-                }
-
-        result = kernel_results[uid]
-        if result == NO_RESULT:
-            return {
-                **request_context,
-                "pending": True,
-                "request_status": "queued",
-                "outputs": "[]",
-            }
-        elif isinstance(result, dict) and result.get("pending") is True:
-            # Return a serialized snapshot while retaining the mutable progress
-            # object until the worker replaces it with the final result.
-            return {
-                **request_context,
-                "pending": True,
-                "request_status": "running",
-                "outputs": json.dumps(result.get("outputs", [])),
-            }
-        else:
-            self.__execution_metadata.get(kernel_id, {}).pop(uid, None)
-            return {
-                **kernel_results.pop(uid),
-                **request_context,
-                "pending": False,
-                "request_status": "complete",
-            }
-
     def pending(self, kernel_id: str) -> list[dict[str, t.Any]]:
-        """Describe active requests without consuming their final results."""
-        requests: list[dict[str, t.Any]] = []
-        for uid, result in self.__execution_results.get(kernel_id, {}).items():
-            metadata = self.__execution_metadata.get(kernel_id, {}).get(uid)
-            context = {
-                "request_id": uid,
-                "kernel_id": kernel_id,
-                "request_url": f"/api/kernels/{kernel_id}/requests/{uid}",
-                "cell_id": metadata.get("cell_id") if isinstance(metadata, dict) else None,
-                "document_path": (
-                    metadata.get("document_path") if isinstance(metadata, dict) else None
-                ),
-                "pending": True,
-            }
-            if result == NO_RESULT:
-                requests.append({**context, "request_status": "queued", "outputs": "[]"})
-            elif isinstance(result, dict) and result.get("pending") is True:
-                requests.append(
-                    {
-                        **context,
-                        "request_status": "running",
-                        "outputs": json.dumps(result.get("outputs", [])),
-                    }
-                )
-        return requests
-
-    def put(
-        self,
-        kernel_id: str,
-        snippet: str,
-        metadata: dict | None = None,
-        remote_server: dict[str, str | None] | None = None,
-    ) -> str:
-        """Add a asynchronous execution request.
-
-        Args:
-            kernel_id: Kernel ID
-            snippet: Snippet to be executed
-            metadata: [optional] Snippet metadata
-            remote_server: [optional] Remote Jupyter server connection
-
-        Returns:
-            Request identifier
-        """
-        uid = str(uuid.uuid4())
-
-        if remote_server is not None:
-            self.__remote_servers[kernel_id] = remote_server
-
-        if kernel_id not in self.__execution_results:
-            self.__execution_results[kernel_id] = {}
-        if kernel_id not in self.__execution_metadata:
-            self.__execution_metadata[kernel_id] = {}
-        # Make the stack aware a request `uid` exists.
-        self.__execution_results[kernel_id][uid] = NO_RESULT
-        self.__execution_metadata[kernel_id][uid] = metadata
-        if kernel_id not in self.__pending_inputs:
-            self.__pending_inputs[kernel_id] = PendingInput()
-        if kernel_id not in self.__tasks:
-            self.__tasks[kernel_id] = asyncio.Queue()
-
-        self.__tasks[kernel_id].put_nowait((uid, snippet, metadata))
-
-        # A worker that has stopped — it could not connect, or the kernel
-        # failed under it — would otherwise leave this request queued forever.
-        worker = self.__workers.get(kernel_id)
-        if worker is None or worker.done():
-            self.__workers[kernel_id] = asyncio.create_task(self._run_worker(kernel_id))
-        return uid
+        """Describe the active requests."""
+        return [
+            {**self.get(kernel_id, r.request_id), "pending": True}
+            for r in self.__requests.values()
+            if r.kernel_id == kernel_id and not r.terminal
+        ]

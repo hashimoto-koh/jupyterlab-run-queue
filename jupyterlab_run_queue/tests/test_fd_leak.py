@@ -1,10 +1,8 @@
-"""Tests for ZMQ context cleanup in ExecutionStack.cancel() and dispose().
+"""Tests for ZMQ context cleanup in ExecutionStack.
 
-Verifies that cancelling or disposing an ExecutionStack properly destroys
+Verifies that dropping a client or disposing an ExecutionStack properly destroys
 the ZMQ context associated with kernel clients, preventing FD leaks.
 """
-
-import asyncio
 
 from unittest.mock import MagicMock
 
@@ -32,28 +30,28 @@ def execution_stack():
     return ExecutionStack(manager, ydoc_extension)
 
 
-async def test_cancel_destroys_zmq_context(execution_stack, mock_client):
-    """cancel() should destroy the client's ZMQ context after stopping channels."""
+async def test_drop_destroys_zmq_context(execution_stack, mock_client):
+    """Dropping a client should destroy the client's ZMQ context after stopping channels."""
     kernel_id = "test-kernel-id"
 
     clients = execution_stack._ExecutionStack__kernel_clients
     clients[kernel_id] = mock_client
 
-    await execution_stack.cancel(kernel_id, timeout=1.0)
+    execution_stack._drop_client(kernel_id)
 
     mock_client.stop_channels.assert_called_once()
     mock_client.context.destroy.assert_called_once_with(linger=0)
 
 
-async def test_cancel_skips_external_context(execution_stack, mock_client):
-    """cancel() should not destroy externally-provided contexts."""
+async def test_drop_skips_external_context(execution_stack, mock_client):
+    """Dropping a client should not destroy externally-provided contexts."""
     kernel_id = "test-kernel-id"
     mock_client._created_context = False
 
     clients = execution_stack._ExecutionStack__kernel_clients
     clients[kernel_id] = mock_client
 
-    await execution_stack.cancel(kernel_id, timeout=1.0)
+    execution_stack._drop_client(kernel_id)
 
     mock_client.stop_channels.assert_called_once()
     mock_client.context.destroy.assert_not_called()
@@ -62,8 +60,6 @@ async def test_cancel_skips_external_context(execution_stack, mock_client):
 async def test_dispose_destroys_all_zmq_contexts(execution_stack):
     """dispose() should destroy contexts for all cached clients."""
     clients = execution_stack._ExecutionStack__kernel_clients
-    workers = execution_stack._ExecutionStack__workers
-    tasks = execution_stack._ExecutionStack__tasks
 
     mock_clients = []
     for i in range(3):
@@ -75,16 +71,6 @@ async def test_dispose_destroys_all_zmq_contexts(execution_stack):
         clients[kid] = client
         mock_clients.append(client)
 
-        # Create a completed worker task so gather() succeeds
-        async def _noop():
-            pass
-
-        workers[kid] = asyncio.create_task(_noop())
-        tasks[kid] = asyncio.Queue()
-
-    # Let the noop tasks complete
-    await asyncio.sleep(0.01)
-
     await execution_stack.dispose()
 
     for client in mock_clients:
@@ -92,13 +78,13 @@ async def test_dispose_destroys_all_zmq_contexts(execution_stack):
         client.context.destroy.assert_called_once_with(linger=0)
 
 
-async def test_cancel_handles_none_context(execution_stack, mock_client):
-    """cancel() should handle clients with no context gracefully."""
+async def test_drop_handles_none_context(execution_stack, mock_client):
+    """Dropping a client should handle clients with no context gracefully."""
     kernel_id = "test-kernel-id"
     mock_client.context = None
 
     clients = execution_stack._ExecutionStack__kernel_clients
     clients[kernel_id] = mock_client
 
-    await execution_stack.cancel(kernel_id, timeout=1.0)
+    execution_stack._drop_client(kernel_id)
     mock_client.stop_channels.assert_called_once()

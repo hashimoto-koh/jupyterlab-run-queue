@@ -6,7 +6,6 @@
 
 import asyncio
 import json
-import time
 
 import pytest
 from jupyter_client.kernelspec import NATIVE_KERNEL_NAME
@@ -237,18 +236,17 @@ async def test_cancel_queued_request_leaves_the_running_one_alone(
 
 
 @pytest.mark.timeout(TEST_TIMEOUT * 2)
-@pytest.mark.parametrize(
-    "jp_server_config",
-    [{"execute_reply_timeout": 0, "cancel_grace_period": 1}],
-    indirect=True,
-)
-async def test_cancel_abandons_a_request_the_kernel_never_ends(
+@pytest.mark.parametrize("jp_server_config", [{"execute_reply_timeout": 0}], indirect=True)
+async def test_a_request_the_kernel_never_got_ends_with_a_restart(
     jp_fetch,
     jp_serverapp,
     pending_kernel_is_ready,  # noqa: F811
     shared_session_id,
 ):
-    """A cancelled request the interrupt cannot end is abandoned after the grace period."""
+    """A request that will never end is refused a DELETE, and ended by a restart.
+
+    Upstream abandoned it, with the worker of the kernel, on DELETE.
+    """
     kernel_id = await _start_kernel(jp_fetch, pending_kernel_is_ready)
     first = await _execute(jp_fetch, kernel_id, "1")
     assert json.loads(first.body)["status"] == "ok"
@@ -259,23 +257,20 @@ async def test_cancel_abandons_a_request_the_kernel_never_ends(
     try:
         lost = await _post_execute(jp_fetch, kernel_id, "1 + 1")
         await _wait_running(jp_fetch, lost)
-
-        start = time.monotonic()
-        cancel = await jp_fetch(lost, method="DELETE")
-        assert cancel.code == 204
-        assert time.monotonic() - start < 1 + 3
-
-        response = await jp_fetch(lost, raise_error=False)
-        assert response.code == 500
-        assert "did not end it" in json.loads(response.body)["error"]
-
-        # The kernel is still usable, through a new client.
-        response = await _execute(jp_fetch, kernel_id, "3")
-        payload = json.loads(response.body)
-        assert payload["status"] == "ok"
-        assert json.loads(payload["outputs"])[0]["data"]["text/plain"] == "3"
+        cancel = await jp_fetch(lost, method="DELETE", raise_error=False)
+        assert cancel.code == 409
     finally:
         other.stop_channels()
+
+    await jp_fetch("api", "kernels", kernel_id, "restart", method="POST", body="{}")
+    response = await _wait_terminal(jp_fetch, lost)
+    assert response.code == 500
+    assert "restarted" in json.loads(response.body)["error"]
+
+    response = await _execute(jp_fetch, kernel_id, "3")
+    payload = json.loads(response.body)
+    assert payload["status"] == "ok"
+    assert json.loads(payload["outputs"])[0]["data"]["text/plain"] == "3"
 
     r = await jp_fetch("api", "kernels", kernel_id, method="DELETE")
     assert r.code == 204

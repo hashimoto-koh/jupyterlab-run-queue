@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import typing as t
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -60,6 +59,37 @@ async def _get_cell(
         document_id=document_id,
         path=document_path if isinstance(document_path, str) and document_path else None,
     )
+
+
+async def _get_cell_in_time(
+    resolver: DocumentResolver | None, metadata: dict, timeout: float | None
+) -> CellHandle | None:
+    """Get the cell, or None when its document cannot be had within `timeout` seconds.
+
+    A document that does not open is no reason not to run the code, nor to
+    keep the other documents of the kernel waiting.
+    """
+    lookup = asyncio.ensure_future(_get_cell(resolver, metadata))
+    try:
+        done, _ = await asyncio.wait({lookup}, timeout=timeout)
+    except asyncio.CancelledError:
+        lookup.add_done_callback(_release_late_cell)
+        raise
+    if not done:
+        # Not cancelled: whoever else waits for the document still gets it.
+        lookup.add_done_callback(_release_late_cell)
+        get_logger().warning("The document of a request did not open within %gs.", timeout)
+        return None
+    try:
+        return lookup.result()
+    except Exception as error:
+        get_logger().warning("The document of a request cannot be written: %r", error)
+        return None
+
+
+def _release_late_cell(lookup: asyncio.Future) -> None:
+    if not lookup.cancelled() and lookup.exception() is None and lookup.result() is not None:
+        lookup.result().release()
 
 
 @dataclass
@@ -275,9 +305,9 @@ def _stdin_hook(kernel_id: str, request_id: str, pending_input: PendingInput, ms
         msg: The stdin msg
     """
     get_logger().debug(f"Execution request {kernel_id} received a input request.")
-    if PendingInput.request_id is not None:
+    if pending_input.is_pending():
         get_logger().error(
-            f"Execution request {kernel_id} received a input request while waiting for an input.\n{msg}"  # noqa: E501
+            f"Execution request {kernel_id} received a input request while waiting for an input."
         )
     header = msg["header"].copy()
     header["date"] = (
@@ -295,54 +325,6 @@ def _get_error(outputs):
         for output in outputs
         if output.get("output_type") == "error"
     )
-
-
-def _threadsafe_hook(
-    loop: asyncio.AbstractEventLoop, callback: t.Callable[[dict], None] | None
-) -> t.Callable[[dict], None] | None:
-    """Run a synchronous remote-client hook safely on the server event loop."""
-    if callback is None:
-        return None
-
-    def hook(message: dict) -> None:
-        completed = threading.Event()
-        errors: list[BaseException] = []
-
-        def invoke() -> None:
-            try:
-                callback(message)
-            except BaseException as error:
-                errors.append(error)
-            finally:
-                completed.set()
-
-        loop.call_soon_threadsafe(invoke)
-        completed.wait()
-        if errors:
-            raise errors[0]
-
-    return hook
-
-
-async def _run_in_thread(callback: t.Callable[[], t.Any]) -> t.Any:
-    """Run a blocking callback without relying on the global asyncio executor."""
-    result: list[t.Any] = []
-    errors: list[BaseException] = []
-
-    def run() -> None:
-        try:
-            result.append(callback())
-        except BaseException as error:
-            errors.append(error)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    while thread.is_alive():
-        await asyncio.sleep(0.01)
-    thread.join()
-    if errors:
-        raise errors[0]
-    return result[0]
 
 
 class ExecuteReplyTimeoutError(TimeoutError):
@@ -365,12 +347,17 @@ async def _execute_interactive(
     the reply is due — the clock starts there, and a reply that has not come
     within ``execute_reply_timeout`` seconds is given up on as lost.
 
+    ``stop_on_error`` is off: the queue decides what follows an error, and the
+    kernel would otherwise abort a request it received just after one.
+
     Raises:
         ExecuteReplyTimeoutError: if the reply did not arrive in time.
     """
     if not execute_reply_timeout:
         return await ensure_async(
-            client.execute_interactive(snippet, output_hook=output_hook, stdin_hook=stdin_hook)
+            client.execute_interactive(
+                snippet, output_hook=output_hook, stdin_hook=stdin_hook, stop_on_error=False
+            )
         )
 
     idle = asyncio.Event()
@@ -384,7 +371,11 @@ async def _execute_interactive(
             idle.set()
 
     execution = asyncio.ensure_future(
-        ensure_async(client.execute_interactive(snippet, output_hook=hook, stdin_hook=stdin_hook))
+        ensure_async(
+            client.execute_interactive(
+                snippet, output_hook=hook, stdin_hook=stdin_hook, stop_on_error=False
+            )
+        )
     )
     went_idle = asyncio.ensure_future(idle.wait())
     try:
@@ -411,6 +402,8 @@ async def _execute_snippet(
     stdin_hook: t.Callable[[dict], None] | None,
     progress: dict[str, t.Any] | None = None,
     execute_reply_timeout: float | None = None,
+    document_timeout: float | None = None,
+    before_send: t.Callable[[], t.Awaitable[None]] | None = None,
 ) -> dict[str, t.Any]:
     """Snippet executor
 
@@ -422,7 +415,10 @@ async def _execute_snippet(
         stdin_hook: The stdin message callback
         progress: Mutable execution progress exposed by the request status endpoint
         execute_reply_timeout: Seconds to wait for the execute reply once the
-            kernel is idle; ``None`` or ``0`` waits forever. Local clients only.
+            kernel is idle; ``None`` or ``0`` waits forever.
+        document_timeout: Seconds to wait for the document of the cell
+        before_send: Awaited once everything is ready, just before the cell is
+            cleared and the code sent. What it raises stops the execution there.
     Returns:
         The execution status and outputs.
     Raises:
@@ -430,8 +426,10 @@ async def _execute_snippet(
     """
     cell = None
     if metadata is not None:
-        cell = await _get_cell(resolver, metadata)
+        cell = await _get_cell_in_time(resolver, metadata, document_timeout)
     try:
+        if before_send is not None:
+            await before_send()
         return await _execute_in_cell(
             client, cell, snippet, metadata, stdin_hook, progress, execute_reply_timeout
         )
@@ -485,43 +483,31 @@ async def _execute_in_cell(
                 "timestamp": execution_start_time,
             },
         )
-    outputs = []
-    if progress is not None:
-        # Keep the same list throughout execution so every output hook is
-        # immediately visible to request polling without copying kernel
-        # messages or waiting for the final execute reply.
-        progress["outputs"] = outputs
+    if progress is None:
+        progress = {}
+    # Keep the same list throughout execution so every output hook is
+    # immediately visible to request polling without copying kernel
+    # messages or waiting for the final execute reply.
+    outputs = progress.setdefault("outputs", [])
+    progress["document_updated"] = cell is not None
     # FIXME we don't check if the session is consistent (aka the kernel is linked to the document)
     #   - should we?
     output_hook = partial(_output_hook, outputs, cell, _StreamState())
-    if not getattr(client, "_run_queue_remote", False):
-        try:
-            reply = await _execute_interactive(
-                client,
-                snippet,
-                output_hook,
-                stdin_hook if client.allow_stdin else None,
-                execute_reply_timeout,
-            )
-        except ExecuteReplyTimeoutError:
-            # The kernel is done with the cell: do not leave it shown as running.
-            if cell is not None:
-                with cell.transaction():
-                    cell.set_execution_state("idle")
-                    cell.delete_metadata("jupyterlab_run_queue")
-            raise
-    else:
-        # Remote WebSocket clients are synchronous. Run their blocking receive
-        # loop in a worker thread while applying document updates on the main loop.
-        loop = asyncio.get_running_loop()
-        reply = await _run_in_thread(
-            partial(
-                client.execute_interactive,
-                snippet,
-                output_hook=_threadsafe_hook(loop, output_hook),
-                stdin_hook=_threadsafe_hook(loop, stdin_hook if client.allow_stdin else None),
-            )
+    try:
+        reply = await _execute_interactive(
+            client,
+            snippet,
+            output_hook,
+            stdin_hook if client.allow_stdin else None,
+            execute_reply_timeout,
         )
+    except BaseException:
+        # Lost, or given up on: do not leave the cell shown as running.
+        if cell is not None:
+            with cell.transaction():
+                cell.set_execution_state("idle")
+                cell.delete_metadata("jupyterlab_run_queue")
+        raise
     reply_content = reply["content"]
     if cell is not None:
         execution_end_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -566,153 +552,3 @@ async def _execute_in_cell(
         # FIXME quid for buffers
         "outputs": json.dumps(outputs),
     }
-
-
-async def dedup_task_queue(q: asyncio.Queue) -> list[str]:
-    """
-    Deduplicate tasks in an asyncio.Queue by keeping only the last
-    submitted task per cell_id.
-
-    Problem:
-        After "Restart Kernel and Run All Cells", tasks from the previous
-        run may still remain in the queue. This causes duplicate tasks
-        for the same cell_id to exist. When consumed, both the old and
-        new tasks run, leading to duplicated execution.
-
-    Solution:
-        This function drains the queue, keeps only the last occurrence
-        of each cell_id, and puts those tasks back into the queue in the
-        correct order. That way, each cell_id has only one pending task.
-    """
-    if q.empty():
-        return []
-
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except asyncio.QueueEmpty:
-            break
-
-    # Keep items without cell_id and only the latest one for duplicated cell_id.
-    last_idx: dict[str, int] = {}
-    for i, item in enumerate(items):
-        metadata = item[2] if len(item) > 2 else None
-        cell_id = metadata.get("cell_id") if isinstance(metadata, dict) else None
-        if isinstance(cell_id, str):
-            last_idx[cell_id] = i
-
-    keep_indices: set[int] = set()
-    for i, item in enumerate(items):
-        metadata = item[2] if len(item) > 2 else None
-        cell_id = metadata.get("cell_id") if isinstance(metadata, dict) else None
-        if isinstance(cell_id, str):
-            if last_idx.get(cell_id) == i:
-                keep_indices.add(i)
-        else:
-            keep_indices.add(i)
-
-    dropped_uids: list[str] = []
-    for i, item in enumerate(items):
-        # Balance the original put before optionally re-queuing the item.
-        q.task_done()
-        if i in keep_indices:
-            await q.put(item)
-        else:
-            dropped_uids.append(item[0])
-
-    return dropped_uids
-
-
-async def kernel_worker(
-    kernel_id: str,
-    client: t.Any,
-    resolver: DocumentResolver | None,
-    queue: asyncio.Queue,
-    results: dict,
-    pending_input: PendingInput,
-    execute_reply_timeout: float | None = None,
-) -> None:
-    """Process execution request in order for a kernel.
-
-    Raises:
-        ExecuteReplyTimeoutError: when a request's execute reply was lost. The
-            request is failed, but the queue is left for a worker with a new
-            client: this one may have lost its route to the kernel.
-    """
-    get_logger().debug(f"Starting worker to process execution requests of kernel {kernel_id}…")
-    to_raise: BaseException | None = None
-    while True:
-        uid = None
-        try:
-            uid, snippet, metadata = await queue.get()
-            for dropped_uid in await dedup_task_queue(queue):
-                results[dropped_uid] = {
-                    "error": "Superseded by a newer queued execution for the same cell_id."
-                }
-            get_logger().debug(f"Processing execution request {uid} for kernel {kernel_id}…")
-            get_logger().debug("%s %s %s", uid, snippet, metadata)
-            # FIXME
-            # client.session.username = username
-            from jupyter_server.gateway.managers import GatewayKernelClient
-
-            if isinstance(client, GatewayKernelClient) and client.channel_socket is None:
-                get_logger().debug(f"start channels {kernel_id}")
-                await client.start_channels()
-            progress = {"pending": True, "outputs": []}
-            results[uid] = progress
-            execution_metadata = dict(metadata or {})
-            execution_metadata.update({"request_id": uid, "kernel_id": kernel_id})
-            results[uid] = await _execute_snippet(
-                client,
-                resolver,
-                snippet,
-                execution_metadata,
-                partial(_stdin_hook, kernel_id, uid, pending_input),
-                progress,
-                execute_reply_timeout=execute_reply_timeout,
-            )
-            get_logger().debug(f"Execution request {uid} processed for kernel {kernel_id}.")
-
-            # stop other tasks if one hits error
-            if results[uid]["status"] == "error":
-                while not queue.empty():
-                    dropped_uid, _, _ = queue.get_nowait()
-                    results[dropped_uid] = {
-                        "error": "Execution cancelled because a previous queued request failed."
-                    }
-                    queue.task_done()
-        except ExecuteReplyTimeoutError as e:
-            # Only this request is failed. The ones queued behind it did
-            # nothing wrong; they run once the stack has reconnected.
-            if uid is not None:
-                results[uid] = {"error": str(e)}
-            get_logger().warning(
-                "Execution request %s for kernel %s failed: %s", uid, kernel_id, e
-            )
-            to_raise = e
-            break
-        except (asyncio.CancelledError, KeyboardInterrupt, RuntimeError) as e:
-            if uid is not None:
-                results[uid] = {"error": str(e)}
-            get_logger().debug(
-                f"Stopping execution requests worker for kernel {kernel_id}…", exc_info=e
-            )
-            # Empty the queue
-            while not queue.empty():
-                dropped_uid, _, _ = queue.get_nowait()
-                results[dropped_uid] = {"error": "Execution cancelled."}
-                queue.task_done()
-            to_raise = e
-            break
-        except BaseException as e:
-            if uid is not None:
-                results[uid] = {"error": str(e)}
-            get_logger().error(
-                f"Failed to process execution request {uid} for kernel {kernel_id}.", exc_info=e
-            )
-        finally:
-            if uid is not None:
-                queue.task_done()
-    if to_raise is not None:
-        raise to_raise
