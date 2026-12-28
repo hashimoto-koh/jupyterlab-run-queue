@@ -6,6 +6,7 @@ JavaScript objects through the global window variable.
 """
 
 import os
+from importlib.util import find_spec
 
 from jupyterlab.galata import configure_jupyter_server
 
@@ -49,7 +50,9 @@ def _tell_the_cuts():
     RoomHistory.cut = cut_and_tell
 
 
-_tell_the_cuts()
+# Without it, `companions.spec.ts` looks at what JupyterLab does by itself.
+if find_spec("jupyterlab_run_queue"):
+    _tell_the_cuts()
 
 # Uncomment to set server log level to debug level
 # c.ServerApp.log_level = "DEBUG"

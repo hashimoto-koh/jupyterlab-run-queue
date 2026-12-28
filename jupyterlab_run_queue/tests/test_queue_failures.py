@@ -388,6 +388,28 @@ async def test_a_renamed_notebook_gets_its_outputs(open_client, raw_fetch):
     assert (await client.call("GET", *parts, ok=False))[0] == 404
 
 
+async def test_a_copy_made_meanwhile_gets_no_outputs(open_client, raw_fetch):
+    """A copy has the same cell ids, and its own queue and results."""
+    client = await open_client("A", "B")
+    a, b = await client.submit(("A", gate("A")), ("B", mark("B")))
+    await until(lambda: client.ran() == "A")
+
+    copied = await raw_fetch(
+        *("api", "contents"), method="POST", body=json.dumps({"copy_from": client.path})
+    )
+    copy = json.loads(copied.body)["path"]
+    room = await client.fetch(*("api", "loro", "session", copy), method="PUT", body="{}")
+    stranger = json.loads(room.body)["roomId"]
+    before = client.root.joinpath(copy).read_text()
+    client.release()
+
+    assert await states(client, a, b) == ["succeeded"] * 2
+    await until(lambda: client.saved("B") == ("B\n", 2))
+    assert stranger != client.document_id
+    assert (await client.call("GET", "documents", stranger, "results"))["results"] == []
+    assert client.root.joinpath(copy).read_text() == before
+
+
 async def test_a_cell_deleted_while_it_runs(open_client, jp_serverapp):
     client = await open_client("A", "B")
     a, b = await client.submit(("A", gate("A")), ("B", mark("B")))

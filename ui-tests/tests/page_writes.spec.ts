@@ -3,10 +3,10 @@ import { Device, gate, mark, TestNotebook } from './helpers';
 
 /*
  * The notebooks whose outputs the page writes. Without a shared document that
- * is every one: `yjs` as the backend, and no `jupyter-collaboration`.
+ * is every one: `yjs` as the backend, and no `jupyter-collaboration`. The
+ * environment variable says that the tests run so.
  */
-const NOT_SHARED =
-  process.env.JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND === 'yjs';
+const NOT_SHARED = !!process.env.JUPYTER_UI_TEST_NOT_SHARED;
 const SETTINGS =
   '/lab/api/settings/jupyterlab-run-queue:notebook-cell-executor';
 const POLL = { timeout: 20_000 };

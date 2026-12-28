@@ -268,9 +268,34 @@ async def test_changing_the_queue_takes_the_right_to_write(open_client, denied):
     response = await client.fetch(*old, "requests", b, method="DELETE", raise_error=False)
     assert response.code == 403
 
+    # Nor does who may not read see what comes out, until the right is back.
+    denied.add(("read", "contents"))
     client.release()
+    await until(lambda: client.ran() == "AB")
+    assert (await client.result(b, ok=False))[0] == 403
+    denied.clear()
     assert (await client.ended(b))["document_updated"] is True
-    assert client.ran() == "AB"
+    assert client.saved("B") == ("B\n", 2)
+
+
+async def test_a_stop_sent_again_leaves_what_was_queued_since(open_client, interruptions):
+    """The answer to a stop is lost, and another page queues a cell before it is asked again."""
+    client = await open_client("A", "B", "C", "D")
+    a, b, c = await client.submit(("A", gate("A")), ("B", mark("B")), ("C", mark("C")))
+    await until(lambda: client.ran() == "A")
+    stop = f"{(await client.queue())['epoch']}.{uuid.uuid4()}"
+    answer = await client.stop(stop)
+    assert answer["removed"] == [b, c]
+    (d,) = await client.submit(("D", mark("D")))
+
+    assert await client.stop(stop) == answer
+
+    client.release()
+    assert (await client.ended(a))["state"] == "succeeded"
+    assert (await client.ended(d))["state"] == "succeeded"
+    assert client.ran() == "AD"
+    assert client.saved("B") == ("old\n", 17)
+    assert interruptions == []
 
 
 async def test_a_restart_ends_the_requests_and_takes_new_ones(open_client, raw_fetch):

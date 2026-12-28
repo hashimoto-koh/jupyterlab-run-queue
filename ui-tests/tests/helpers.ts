@@ -36,7 +36,10 @@ export class TestNotebook {
   }
 
   /** Cells by their id: their code, and more of them if needed. */
-  async create(cells: Record<string, string | object>): Promise<void> {
+  async create(
+    cells: Record<string, string | object>,
+    kernel = 'python3'
+  ): Promise<void> {
     await this.put(this.folder, { type: 'directory' });
     await this.put(this.path, {
       type: 'notebook',
@@ -45,7 +48,7 @@ export class TestNotebook {
         nbformat: 4,
         nbformat_minor: 5,
         metadata: {
-          kernelspec: { name: 'python3', display_name: 'Python 3 (ipykernel)' }
+          kernelspec: { name: kernel, display_name: kernel }
         },
         cells: Object.entries(cells).map(([id, cell]) => ({
           id,
@@ -93,11 +96,21 @@ export class TestNotebook {
     return response.ok() ? (await response.json()).content : '';
   }
 
+  /** The cells in the file. */
+  async cells(): Promise<any[]> {
+    for (;;) {
+      const response = await this.request.get(`/api/contents/${this.path}`);
+      if (response.ok()) {
+        return (await response.json()).content.cells;
+      }
+      expect(response.status()).not.toBe(404);
+      // Jupyter writes the file in place: it was read halfway.
+    }
+  }
+
   /** The text of the outputs of each cell in the file. */
   async saved(): Promise<string[]> {
-    const response = await this.request.get(`/api/contents/${this.path}`);
-    const { content } = await response.json();
-    return content.cells.map((cell: any) =>
+    return (await this.cells()).map((cell: any) =>
       cell.outputs.map((output: any) => [output.text].flat().join('')).join('')
     );
   }

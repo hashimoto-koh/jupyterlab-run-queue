@@ -17,6 +17,12 @@ const old = (source: string) => ({
   outputs: [{ output_type: 'stream', name: 'stdout', text: 'old\n' }]
 });
 
+// The history of a Loro room.
+const inLoro =
+  process.env.JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND === 'yjs'
+    ? test.skip
+    : test;
+
 const stars = (device: Device) =>
   device.page.locator('.jp-InputPrompt', { hasText: '*' });
 const marks = (device: Device) => device.page.locator('.jp-RunQueue-cell');
@@ -119,6 +125,8 @@ test('a kernel that is shut down leaves nothing waiting', async ({
   await device.runAll();
   await expect.poll(() => notebook.ran(), POLL).toBe('A');
   await expect(device.status(1)).toHaveText('Queued');
+  // The kernel sends what is printed a little later.
+  await expect(device.output(0)).toContainText('out-A', POLL);
   await notebook.dispose();
 
   await expect(device.note(0)).toContainText('not known how', POLL);
@@ -187,77 +195,76 @@ test('cells that wait can be moved, and their notebook renamed', async ({
   await device.close();
 });
 
-test('a page that was away follows after the history was cut', async ({
-  browser,
-  notebook,
-  request
-}) => {
-  // Not the same image each time: it could be stored once.
-  const image =
-    'import base64, os\nfrom IPython.display import display\n' +
-    "display({'image/png': base64.b64encode(os.urandom(600_000)).decode(), 'text/plain': 'image'}, raw=True)\n" +
-    mark('A');
-  await notebook.create({ A: image, B: 'before = 1' });
-  const away = await Device.open(browser, notebook);
-  const device = await Device.open(browser, notebook);
-  await device.select(0);
-  await device.page.keyboard.press('Control+Enter');
-  await expect(away.output(0)).toContainText('out-A', POLL);
-  await away.disconnect();
-  await away.setSource(1, 'typed_offline = 1');
-  for (let runs = 2; runs <= 8; runs++) {
+inLoro(
+  'a page that was away follows after the history was cut',
+  async ({ browser, notebook, request }) => {
+    // Not the same image each time: it could be stored once.
+    const image =
+      'import base64, os\nfrom IPython.display import display\n' +
+      "display({'image/png': base64.b64encode(os.urandom(600_000)).decode(), 'text/plain': 'image'}, raw=True)\n" +
+      mark('A');
+    await notebook.create({ A: image, B: 'before = 1' });
+    const away = await Device.open(browser, notebook);
+    const device = await Device.open(browser, notebook);
+    await device.select(0);
     await device.page.keyboard.press('Control+Enter');
-    await expect.poll(() => notebook.ran(), POLL).toBe('A'.repeat(runs));
-    // Each is saved: that is when the history is looked at.
-    await expect(device.prompt(0)).toHaveText(`[${runs}]:`);
-    await device.page.waitForTimeout(700);
+    await expect(away.output(0)).toContainText('out-A', POLL);
+    await away.disconnect();
+    await away.setSource(1, 'typed_offline = 1');
+    for (let runs = 2; runs <= 8; runs++) {
+      await device.page.keyboard.press('Control+Enter');
+      await expect.poll(() => notebook.ran(), POLL).toBe('A'.repeat(runs));
+      // Each is saved: that is when the history is looked at.
+      await expect(device.prompt(0)).toHaveText(`[${runs}]:`);
+      await device.page.waitForTimeout(700);
+    }
+    const room = await device.page.evaluate(() =>
+      (
+        window as any
+      ).jupyterapp.shell.currentWidget.content.model.sharedModel.getState(
+        'document_id'
+      )
+    );
+    await expect
+      .poll(async () => {
+        const cuts = await request.get(
+          `/api/contents/history-cuts?type=file&format=text&t=${Date.now()}`
+        );
+        return cuts.ok() ? (await cuts.json()).content : '';
+      }, POLL)
+      .toContain(room);
+    await away.reconnect();
+
+    await expect(away.prompt(0)).toHaveText('[8]:', { timeout: 40_000 });
+    await expect(away.output(0)).toContainText('out-A');
+    await expect(away.output(0).locator('img')).toHaveCount(1);
+    await expect(device.cell(1)).toContainText('typed_offline = 1', POLL);
+    await expect(away.cell(1)).toContainText('typed_offline = 1');
+    await away.close();
+    await device.close();
   }
-  const room = await device.page.evaluate(() =>
-    (
-      window as any
-    ).jupyterapp.shell.currentWidget.content.model.sharedModel.getState(
-      'document_id'
-    )
-  );
-  await expect
-    .poll(async () => {
-      const cuts = await request.get(
-        `/api/contents/history-cuts?type=file&format=text&t=${Date.now()}`
-      );
-      return cuts.ok() ? (await cuts.json()).content : '';
-    }, POLL)
-    .toContain(room);
-  await away.reconnect();
+);
 
-  await expect(away.prompt(0)).toHaveText('[8]:', { timeout: 40_000 });
-  await expect(away.output(0)).toContainText('out-A');
-  await expect(away.output(0).locator('img')).toHaveCount(1);
-  await expect(device.cell(1)).toContainText('typed_offline = 1', POLL);
-  await expect(away.cell(1)).toContainText('typed_offline = 1');
-  await away.close();
-  await device.close();
-});
-
-test('a page that cannot follow any more offers to reload', async ({
-  browser,
-  notebook
-}) => {
-  await notebook.create({ A: mark('A') });
-  const device = await Device.open(browser, notebook);
-  await device.closeSockets(4003, 'The page is too old to catch up.');
-  const notice = device.page
-    .locator('.Toastify__toast')
-    .filter({ hasText: /reload/i });
-  await expect(notice).toBeVisible(POLL);
-  await notice.getByRole('button', { name: /reload/i }).click();
-  await expect(notice).toHaveCount(0, POLL);
-  await device.page.locator('.jp-Notebook .jp-CodeCell').first().waitFor();
-  await device.page.waitForFunction(
-    () =>
-      (window as any).jupyterapp?.shell?.currentWidget?.sessionContext?.session
-        ?.kernel?.status === 'idle'
-  );
-  await device.runAll();
-  await expect(device.output(0)).toContainText('out-A', POLL);
-  await device.close();
-});
+inLoro(
+  'a page that cannot follow any more offers to reload',
+  async ({ browser, notebook }) => {
+    await notebook.create({ A: mark('A') });
+    const device = await Device.open(browser, notebook);
+    await device.closeSockets(4003, 'The page is too old to catch up.');
+    const notice = device.page
+      .locator('.Toastify__toast')
+      .filter({ hasText: /reload/i });
+    await expect(notice).toBeVisible(POLL);
+    await notice.getByRole('button', { name: /reload/i }).click();
+    await expect(notice).toHaveCount(0, POLL);
+    await device.page.locator('.jp-Notebook .jp-CodeCell').first().waitFor();
+    await device.page.waitForFunction(
+      () =>
+        (window as any).jupyterapp?.shell?.currentWidget?.sessionContext
+          ?.session?.kernel?.status === 'idle'
+    );
+    await device.runAll();
+    await expect(device.output(0)).toContainText('out-A', POLL);
+    await device.close();
+  }
+);

@@ -56,6 +56,17 @@ The server asks for no login. To have each page log in, with a token or a passwo
 JUPYTER_UI_TEST_AUTH=password jlpm playwright test panel
 ```
 
+Some tests run only when a variable says that what they need is there:
+
+| Variable | |
+| --- | --- |
+| `JUPYTER_UI_TEST_JULIA=julia-1.11` | `julia`: the name of an IJulia kernel |
+| `JUPYTER_UI_TEST_COMPANIONS=yes` | `companions`: `ipywidgets`, `tqdm`, `jupyterlab-execute-time`, `jupyterlab-cell-flash`, `jupyterlab-freeze` and `jupyterlab-unfold` are installed. `standard` checks the same of JupyterLab's own executor, in an environment without this extension |
+| `JUPYTER_UI_TEST_NOT_SHARED=1` | `page_writes`: notebooks are not shared. Set `JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND=yjs` too, in an environment without `jupyter-collaboration` |
+
+With `JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND=yjs` and `jupyter-collaboration`, every other test
+runs on Yjs, but those on the history of a Loro room.
+
 Test results will be shown in the terminal. In case of any test failures, the test report
 will be opened in your browser at the end of the tests execution; see
 [Playwright documentation](https://playwright.dev/docs/test-reporters#html-reporter)

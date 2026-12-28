@@ -187,6 +187,38 @@ test('an edited cell says that its outputs come from other code', async ({
   await Promise.all([device.close(), other.close()]);
 });
 
+test('a cell edited before the pages are closed keeps the edit and its outputs', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({ A: gate('A'), B: mark('B') });
+  const device = await Device.open(browser, notebook);
+  await device.runAll();
+  await expect.poll(() => notebook.ran(), POLL).toBe('A');
+  await device.setSource(0, 'edited = 1');
+  const inFile = async () =>
+    (await notebook.cells()).map(cell => [
+      [cell.source].flat().join('') === 'edited = 1',
+      cell.execution_count,
+      cell.outputs.map((o: any) => [o.text].flat().join('')).join('')
+    ]);
+  await expect.poll(async () => (await inFile())[0][0], POLL).toBe(true);
+  await device.close();
+  await notebook.release();
+
+  // On disk before any page is back.
+  await expect.poll(inFile, POLL).toEqual([
+    [true, 1, expect.stringContaining('end-A')],
+    [false, 2, 'out-B\n']
+  ]);
+  const other = await Device.open(browser, notebook);
+  await expect(other.note(0)).toContainText('code was changed');
+  await expect(other.note(1)).toHaveCount(0);
+  await expect(other.output(0)).toContainText('end-A');
+  expect(await notebook.ran()).toBe('AB');
+  await other.close();
+});
+
 test('an input is asked on every page, taken once, and never logged', async ({
   browser,
   notebook
@@ -377,4 +409,43 @@ test('a result that is not in the notebook can be seen and put there', async ({
   await expect.poll(() => notebook.saved(), POLL).toEqual(['out-A\n']);
   expect(await notebook.ran()).toBe('A');
   await device.close();
+});
+
+test('a display is updated in every cell that shows it, and in the file', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({
+    A: "h = display('first', display_id='d')",
+    B: "display('first', display_id='d')\nprint('mine')",
+    C: "print('other')",
+    D: "from IPython.display import update_display\nupdate_display('second', display_id='d')"
+  });
+  const [first, second] = [
+    await Device.open(browser, notebook),
+    await Device.open(browser, notebook)
+  ];
+  await first.runAll();
+  for (const device of [first, second]) {
+    for (const index of [0, 1]) {
+      await expect(device.output(index)).toContainText("'second'", POLL);
+      await expect(device.output(index)).not.toContainText('first');
+    }
+    // In the order they came.
+    await expect(device.output(1)).toHaveText(/'second'\s*mine\s*$/);
+    await expect(device.output(2)).toHaveText(/^\s*other\s*$/);
+    await expect(device.output(3)).toHaveText(/^\s*$/);
+  }
+  await expect
+    .poll(
+      async () =>
+        (await notebook.cells()).map(cell =>
+          cell.outputs.map((o: any) =>
+            [o.data?.['text/plain'] ?? o.text].flat().join('')
+          )
+        ),
+      POLL
+    )
+    .toEqual([["'second'"], ["'second'", 'mine\n'], ['other\n'], []]);
+  await Promise.all([first.close(), second.close()]);
 });
