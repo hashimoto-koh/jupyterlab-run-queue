@@ -230,12 +230,26 @@ async def test_session_refuses_what_is_not_a_notebook(jp_root_dir, jp_fetch):
 
 async def test_session_needs_the_right_to_read(write_notebook, jp_fetch, allowed):
     write_notebook(_notebook())
-    allowed(write=False)
+    allowed(read=False)
 
     with pytest.raises(HTTPClientError) as error:
         await jp_fetch("api", "loro", "session", "test.ipynb", method="PUT", body="{}")
 
     assert error.value.code == 403
+
+
+async def test_session_is_open_to_who_may_only_read(
+    write_notebook, open_session, connect, allowed
+):
+    target = write_notebook(_notebook())
+    before = target.read_bytes()
+    allowed(write=False)
+
+    session = await open_session()
+
+    async with connect(session["roomId"]) as client:
+        assert client.access == "view"
+    assert target.read_bytes() == before
 
 
 # -- the WebSocket

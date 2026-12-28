@@ -68,8 +68,9 @@ class LoroSessionHandler(APIHandler):
         super().initialize(*args, **kwargs)
         self._service = service
 
+    # A PUT that writes nothing: who may only read the notebook views its room.
     @tornado.web.authenticated
-    @authorized
+    @authorized(action="read")
     async def put(self, path: str) -> None:
         """Answer ``{"roomId", "fileId"?, "format", "type"}`` for the notebook
         at `path`.
