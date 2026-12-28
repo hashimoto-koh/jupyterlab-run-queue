@@ -15,6 +15,7 @@ import type { ICellInQueue, NotebookQueue } from './notebookQueue';
 import {
   normalizeServerOutputs,
   reconcileOutputSnapshot,
+  StalledOutputs,
   untilShown
 } from './outputReconciliation';
 import type { IRequest, IResult } from './requestServer';
@@ -314,6 +315,9 @@ export class NotebookView {
       sharedModel.execution_count = null;
       sharedModel.executionState = 'running';
     }
+    const stalled = this._panel.context.model.collaborative
+      ? new StalledOutputs(SHARED)
+      : null;
     let previous: any[] | undefined;
     for (let delay = FOLLOW; ; delay = Math.min(delay * 2, MAX_FOLLOW)) {
       const active = this._queue.cells().get(sharedModel.getId())?.active;
@@ -328,8 +332,11 @@ export class NotebookView {
         const result = await client.running(kernelId, id, 'all');
         if (!cell.isDisposed && result.ended === null) {
           const outputs = normalizeServerOutputs(result.outputs ?? []);
-          reconcileOutputSnapshot(cell, outputs, previous);
-          previous = outputs;
+          if (stalled?.check(sharedModel.getOutputs(), outputs) ?? true) {
+            reconcileOutputSnapshot(cell, outputs, previous);
+            stalled?.wrote(sharedModel.getOutputs());
+            previous = outputs;
+          }
         }
       } catch {
         // The next look, or the result, makes up for it.

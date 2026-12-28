@@ -232,6 +232,39 @@ export function reconcileOutputSnapshot(
   }
 }
 
+/**
+ * Tells when the shared document no longer brings the outputs to a cell.
+ *
+ * The server's answer is often a little ahead of the document. Written into
+ * the cell then, the outputs would be there twice once the document has them.
+ */
+export class StalledOutputs {
+  /** @param _patience Milliseconds without a change before it is stalled */
+  constructor(private readonly _patience: number) {}
+
+  /** Whether the cell lacks outputs of the server that nothing brings. */
+  check(current: any[], server: any[], now = Date.now()): boolean {
+    const there = server.length
+      ? isOutputPrefix(server, current)
+      : current.length === 0;
+    if (there || !JSONExt.deepEqual(current, this._outputs)) {
+      this.wrote(current, there ? null : now);
+      return false;
+    }
+    this._since ??= now;
+    return now - this._since >= this._patience;
+  }
+
+  /** The cell holds these outputs, which did not come from the document. */
+  wrote(outputs: any[], since = this._since): void {
+    this._outputs = JSONExt.deepCopy(outputs);
+    this._since = since;
+  }
+
+  private _outputs: any[] = [];
+  private _since: number | null = null;
+}
+
 /** Wait until the notebook shows an execution; it may never. */
 export async function untilShown(
   cell: CodeCell,
