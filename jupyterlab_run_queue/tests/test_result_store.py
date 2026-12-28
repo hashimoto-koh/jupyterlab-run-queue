@@ -46,6 +46,7 @@ def keep(store, text="1", kernel="k", document="d"):
         "kernel_id": kernel,
         "cell_id": "A",
         "state": "succeeded",
+        "document_updated": False,
         "ended": store._now(),
     }
     store.keep(meta, json.dumps([{**OUTPUT, "text": text}]))

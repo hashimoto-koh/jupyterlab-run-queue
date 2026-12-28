@@ -245,6 +245,7 @@ class ResultStore:
             "kernel_id": entry.meta["kernel_id"],
             "cell_id": entry.meta.get("cell_id"),
             "state": entry.meta.get("state"),
+            "document_updated": entry.meta.get("document_updated"),
             "reason": reason,
             "expired": self._now(),
         }

@@ -9,6 +9,7 @@ executions are read from it, not from what the server says of them.
 """
 
 import asyncio
+import hashlib
 import json
 import uuid
 
@@ -421,3 +422,37 @@ async def test_the_id_of_a_notebook_by_its_path(open_client, denied):
     assert (await client.call("GET", "documents", path="none.ipynb", ok=False))[0] == 404
     denied.add(("read", "contents"))
     assert (await client.call("GET", "documents", path=client.path, ok=False))[0] == 403
+
+
+async def test_a_page_can_compare_what_waits_with_its_cells(open_client):
+    client = await open_client("A", "B")
+    a, _ = await client.submit(("A", gate("A")), ("B", mark("B")))
+    await until(lambda: client.ran() == "A")
+
+    def digest(code):
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    view = await client.queue()
+    listed = {r["cell_id"]: r["code_digest"] for r in view["requests"]}
+    assert listed == {"A": digest(gate("A"))[:16], "B": digest(mark("B"))[:16]}
+    client.release()
+    assert (await client.ended(a))["code_digest"] == digest(gate("A"))
+
+
+async def test_the_queue_says_when_the_server_stops_an_idle_kernel(
+    open_client, jp_serverapp, monkeypatch
+):
+    client = await open_client("A")
+    assert (await client.queue())["idle_shutdown"] is None
+    manager = jp_serverapp.kernel_manager
+    monkeypatch.setattr(manager, "cull_idle_timeout", 3600)
+    monkeypatch.setattr(manager, "cull_busy", True)
+    assert (await client.queue())["idle_shutdown"] == {
+        "seconds": 3600,
+        "busy": True,
+        "connected": False,
+    }
+    # The specification of a kernel may say otherwise.
+    spec = manager.get_kernel(client.kernel_id).kernel_spec
+    monkeypatch.setattr(spec, "metadata", {"cull_idle_timeout": 60})
+    assert (await client.queue())["idle_shutdown"]["seconds"] == 60

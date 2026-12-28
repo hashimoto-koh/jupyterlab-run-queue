@@ -15,6 +15,7 @@ Nothing here interrupts a kernel, stops it, or ends a worker either.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import time
@@ -42,6 +43,8 @@ TERMINAL = frozenset({SUCCEEDED, FAILED, INTERRUPTED, CANCELLED, SKIPPED, LOST})
 
 #: Of a cell, what a list of requests shows.
 EXCERPT_LENGTH = 80
+#: Of the digest of its code: enough to tell that a page shows other code.
+SHORT_DIGEST = 16
 
 #: Tag of a cell whose exception does not stop the ones after it.
 RAISES_EXCEPTION = "raises-exception"
@@ -85,6 +88,11 @@ class Cell:
     tags: tuple[str, ...] = ()
     record_timing: bool = False
 
+    @functools.cached_property
+    def digest(self) -> str:
+        """Compared with the source a page shows, to tell that it changed."""
+        return hashlib.sha256(self.code.encode("utf-8")).hexdigest()
+
 
 @dataclass(eq=False)
 class Request:
@@ -127,19 +135,10 @@ class Request:
     def terminal(self) -> bool:
         return self.state in TERMINAL
 
-    @property
-    def code_digest(self) -> str:
-        """Compared with the source a page shows, to tell that it changed."""
-        return hashlib.sha256(self.cell.code.encode("utf-8")).hexdigest()
-
     def summary(self) -> dict[str, t.Any]:
         """What a list shows: neither the outputs nor the whole code."""
         first = next((line.strip() for line in self.cell.code.splitlines() if line.strip()), "")
-        # What runs can be compared with what a page shows; the ones that wait
-        # may still change, and there can be many.
-        digest = {"code_digest": self.code_digest} if self.state in ACTIVE else {}
         return {
-            **digest,
             "request_id": self.request_id,
             "batch_id": self.batch_id,
             "cell_id": self.cell.cell_id,
@@ -147,6 +146,7 @@ class Request:
             "version": self.version,
             "state": self.state,
             "input_id": self.input_id,
+            "code_digest": self.cell.digest[:SHORT_DIGEST],
             "excerpt": first[:EXCERPT_LENGTH],
         }
 
@@ -161,7 +161,7 @@ class Request:
             "execution_count": self.execution_count,
             "document_updated": self.document_updated,
             "outputs_incomplete": self.outputs_incomplete,
-            "code_digest": self.code_digest,
+            "code_digest": self.cell.digest,
             "created": self.created,
             "started": self.started,
             "ended": self.ended,

@@ -209,7 +209,24 @@ class QueueHandler(QueueAPIHandler):
         queue, document_id = await self.queue_of(
             kernel_id, self.get_query_argument("document_id"), READ
         )
-        self.answer(queue.view(document_id))
+        self.answer({**queue.view(document_id), "idle_shutdown": self.idle_shutdown(kernel_id)})
+
+    def idle_shutdown(self, kernel_id: str) -> dict[str, t.Any] | None:
+        """When the server stops the kernel by itself, None if it does not.
+
+        A page says it: the variables go with the kernel.
+        """
+        manager = self.kernel_manager
+        if getattr(manager, "cull_idle_timeout", 0) <= 0:
+            # It does not look at the kernels at all.
+            return None
+        spec = manager.get_kernel(kernel_id).kernel_spec
+        metadata = spec.metadata if spec is not None else {}
+        return {
+            "seconds": metadata.get("cull_idle_timeout", manager.cull_idle_timeout),
+            "busy": manager.cull_busy,
+            "connected": manager.cull_connected,
+        }
 
 
 class BatchesHandler(QueueAPIHandler):
