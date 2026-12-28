@@ -44,6 +44,11 @@ export interface ILoroContentProviderOptions {
   ) => Promise<Response>;
   /** Options of the rooms: presence throttle, reconnection delays, the WebSocket class. */
   join?: LoroNotebookProviderOptions['join'];
+  /**
+   * Called when the server closes the room of an open notebook for good: what
+   * is typed there from now on is not saved.
+   */
+  onClosed?: (path: string, reason: string) => void;
 }
 
 /**
@@ -154,7 +159,8 @@ export class LoroContentProvider implements IContentProvider {
   }
 
   private _open(path: string): LoroNotebook {
-    const { serverSettings, identity, makeRequest, join } = this._options;
+    const { serverSettings, identity, makeRequest, join, onClosed } =
+      this._options;
     const notebook = new LoroNotebook();
     const open: IOpenNotebook = {
       path,
@@ -163,7 +169,7 @@ export class LoroContentProvider implements IContentProvider {
         if (notebook.isDisposed) {
           throw new Error(`"${open.path}" was closed before its room opened.`);
         }
-        return new LoroNotebookProvider({
+        const provider = new LoroNotebookProvider({
           notebook,
           user: toPresenceUser(user),
           join,
@@ -177,6 +183,17 @@ export class LoroContentProvider implements IContentProvider {
               fetch: (url, init) => makeRequest(url, init, serverSettings)
             })
         });
+        let synced = false;
+        provider.on('synced', value => {
+          synced ||= value;
+        });
+        provider.on('error', error => {
+          // Before it opened, the document's context shows why it did not.
+          if (synced && 'fatal' in error && error.fatal) {
+            onClosed?.(open.path, error.message);
+          }
+        });
+        return provider;
       })
     };
     // Told to whoever asks for the file; never an unhandled rejection.

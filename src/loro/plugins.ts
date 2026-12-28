@@ -14,6 +14,7 @@ import {
   JupyterFrontEnd,
   JupyterFrontEndPlugin
 } from '@jupyterlab/application';
+import { Notification } from '@jupyterlab/apputils';
 import {
   EditorExtensionRegistry,
   IEditorExtensionRegistry,
@@ -85,6 +86,16 @@ export function registerLoroCursors(
           )
         : null;
     }
+  });
+}
+
+/** Say that a page is not part of its notebook any more, until it is reloaded. */
+export function notifyClosed(path: string, reason: string): void {
+  Notification.error(`${path} is disconnected. ${reason}`, {
+    autoClose: false,
+    actions: [
+      { label: 'Reload the page', callback: () => window.location.reload() }
+    ]
   });
 }
 
@@ -199,7 +210,8 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
         }
         return users.identity;
       },
-      makeRequest: ServerConnection.makeRequest
+      makeRequest: ServerConnection.makeRequest,
+      onClosed: notifyClosed
     });
     registry.register(LORO_CONTENT_PROVIDER_ID, provider);
 

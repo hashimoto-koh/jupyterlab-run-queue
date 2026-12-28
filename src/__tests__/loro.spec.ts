@@ -42,6 +42,9 @@ jest.mock('@jupyterlab/codemirror', () => ({
   },
   ybinding: (options: unknown) => ({ ybinding: options })
 }));
+jest.mock('@jupyterlab/apputils', () => ({
+  Notification: { error: jest.fn() }
+}));
 jest.mock('@jupyterlab/services', () => ({
   ServerConnection: { makeRequest: jest.fn() }
 }));
@@ -68,6 +71,7 @@ const frame = (
 
 const rooms = new Map<string, LoroDoc>();
 const opened: string[] = [];
+const sockets: RoomSocket[] = [];
 
 function roomDoc(id: string): LoroDoc {
   let doc = rooms.get(id);
@@ -107,6 +111,7 @@ class RoomSocket {
 
   constructor(url: string) {
     opened.push(url);
+    sockets.push(this);
     const { pathname, searchParams } = new URL(url);
     this.doc = roomDoc(decodeURIComponent(pathname.split('/').pop()!));
     this.access = searchParams.get('token') === 'reader' ? 'view' : 'update';
@@ -133,9 +138,9 @@ class RoomSocket {
     }
   }
 
-  close(code = 1000): void {
+  close(code = 1000, reason = ''): void {
     this.readyState = 3;
-    this.onclose?.({ code, reason: '' });
+    this.onclose?.({ code, reason });
   }
 
   private answer(bytes: Uint8Array): void {
@@ -282,7 +287,11 @@ describe('the Loro content provider', () => {
   let sessions: Array<{ url: string; method: string }>;
   let providers: LoroContentProvider[];
 
-  const contentProvider = (drive = fakeDrive(), token = '') => {
+  const contentProvider = (
+    drive = fakeDrive(),
+    token = '',
+    onClosed?: (path: string, reason: string) => void
+  ) => {
     const provider = new LoroContentProvider({
       drive: drive as any,
       serverSettings: {
@@ -291,6 +300,7 @@ describe('the Loro content provider', () => {
         token
       } as any,
       identity: async () => identity,
+      onClosed,
       join: { WebSocket: RoomSocket as any },
       makeRequest: async (url, init) => {
         sessions.push({ url, method: String(init.method) });
@@ -324,6 +334,31 @@ describe('the Loro content provider', () => {
 
   afterEach(() => {
     providers.forEach(provider => provider.dispose());
+  });
+
+  it('says so when the room of an open notebook is closed for good', async () => {
+    const onClosed = jest.fn();
+    const { provider } = contentProvider(undefined, undefined, onClosed);
+    provider.sharedModelFactory.createNew({
+      path: 'work/analysis.ipynb',
+      format: 'json',
+      contentType: 'notebook',
+      collaborative: true
+    });
+    await provider.get('work/analysis.ipynb', {
+      type: 'notebook',
+      format: 'json',
+      content: true
+    });
+    const count = sockets.length;
+
+    sockets[count - 1].close(4003, 'Reload the page to go on.');
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(onClosed.mock.calls[0][0]).toBe('work/analysis.ipynb');
+    expect(onClosed.mock.calls[0][1]).toContain('Reload the page');
+    expect(sockets.length).toBe(count);
   });
 
   it('opens a notebook on its room: the session, then the content over the websocket', async () => {
