@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 import os
+import stat
 
 import pytest
 from jupyter_core.utils import ensure_async
@@ -240,6 +241,7 @@ async def test_the_files_of_the_history_are_limited(history, tmp_path):
     for _ in range(4):
         files.add("room", b"x" * 10)
     assert len(files._files("room")) == 2
+    assert {stat.S_IMODE(p.stat().st_mode) for p in files._files("room")} == {0o600}
     files.max_age = 0
     files.clean("room")
     assert files._files("room") == []

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-import os
 import shutil
 import sys
 import time
@@ -39,6 +38,7 @@ from loro_sync.protocol import (
 )
 
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.private_file import write_private
 from loro import ExportMode, Frontiers, LoroDoc, VersionVector
 
 if t.TYPE_CHECKING:
@@ -87,11 +87,8 @@ class HistoryFiles:
 
     def add(self, name: str, snapshot: bytes) -> None:
         folder = self.directory / name
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{time.time_ns():020d}.loro"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_bytes(snapshot)
-        os.replace(temporary, path)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private(folder / f"{time.time_ns():020d}.loro", snapshot)
         self.clean(name)
 
     def clean(self, name: str) -> None:

@@ -33,6 +33,7 @@ from nbmodel import NotebookModel, new_cell_id
 from tornado.web import HTTPError
 
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.private_file import write_private
 
 #: Origin of the commit that brings a change of the file into the room.
 FILE_ORIGIN = "jupyterlab-run-queue:file"
@@ -276,10 +277,8 @@ class ContentsRoomStore:
 
     @staticmethod
     def _write(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private(path, data)
 
     async def _write_stamp(self, room_id: str, state: FileState) -> None:
         stamp = {"room_id": room_id, "path": state.path, "last_modified": state.last_modified}

@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import stat
 
 import nbformat
 import pytest
@@ -392,6 +393,8 @@ async def test_cold_load_takes_the_snapshot_and_its_history(
         await eventually(lambda: NotebookModel(room.doc).get_cell_source("second") == "b = 20")
     assert await service.server.evict("notebook", room_id)
     assert service.server.get_room("notebook", room_id) is None
+    kept = [service.store._file(room_id, suffix) for suffix in (".loro", ".json")]
+    assert [stat.S_IMODE(path.stat().st_mode) for path in kept] == [0o600] * 2
 
     # Written while offline, on the document the client kept.
     NotebookModel(doc).set_cell_source("title", "# Offline title")

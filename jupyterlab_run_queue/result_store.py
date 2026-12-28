@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.private_file import write_private
 from jupyterlab_run_queue.run_queue import CANCELLED, SKIPPED
 
 #: Why a result is not there any more.
@@ -303,19 +304,7 @@ class ResultStore:
         data = f"{json.dumps({'format': _FORMAT, **meta})}\n{outputs}\n".encode()
         if shutil.disk_usage(path.parent).free - len(data) < self.min_free_bytes:
             raise _LowSpaceError
-        self._replace(path, data)
-
-    @staticmethod
-    def _replace(path: Path, data: bytes) -> None:
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        try:
-            # Its owner's only, from the start.
-            with open(os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb") as f:
-                f.write(data)
-            os.replace(temporary, path)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+        write_private(path, data)
 
     @staticmethod
     def _read(path: Path) -> str | None:
@@ -341,7 +330,7 @@ class ResultStore:
     def _write_expired(self, tombstones: list[dict[str, t.Any]]) -> None:
         data = "".join(json.dumps(tombstone) + "\n" for tombstone in tombstones).encode()
         try:
-            self._replace(t.cast(Path, self.directory) / _EXPIRED, data)
+            write_private(t.cast(Path, self.directory) / _EXPIRED, data)
         except OSError as error:
             get_logger().error("The list of old results failed: %s", type(error).__name__)
 
