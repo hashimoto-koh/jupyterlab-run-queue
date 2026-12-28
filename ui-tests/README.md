@@ -10,7 +10,11 @@ The Playwright configuration is defined in [playwright.config.js](./playwright.c
 The JupyterLab server configuration to use for the integration test is defined
 in [jupyter_server_test_config.py](./jupyter_server_test_config.py).
 
-The default configuration will produce video for failing tests and an HTML report.
+No video, screenshot or trace is kept: they would show the code and the outputs.
+
+`tests/helpers.ts` opens notebooks as separate devices, each a browser context of its own, holds a
+cell until a file is there, and cuts the network of one device. What ran is read from a file the
+cells write.
 
 > There is a UI mode that you may like; see the
 > [Playwright UI mode documentation](https://playwright.dev/docs/test-ui-mode).

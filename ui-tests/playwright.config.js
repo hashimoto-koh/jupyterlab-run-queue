@@ -9,7 +9,16 @@ const baseURL = `http://localhost:${port}`;
 
 module.exports = {
   ...baseConfig,
-  use: { ...baseConfig.use, baseURL },
+  // One kernel server for all of them.
+  workers: 1,
+  use: {
+    ...baseConfig.use,
+    baseURL,
+    // They would keep the code and the outputs of the notebooks.
+    trace: 'off',
+    video: 'off',
+    screenshot: 'off'
+  },
   webServer: {
     command: 'jlpm start',
     url: `${baseURL}/lab`,
