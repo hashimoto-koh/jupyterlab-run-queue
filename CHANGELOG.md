@@ -17,7 +17,18 @@
   tagged `raises-exception`. Running a cell again while it waits queues it twice.
 - `DELETE /api/kernels/{id}/requests/{id}` takes a waiting request out and no longer interrupts a
   running one, which is answered `409`. The `cancel_grace_period` setting is gone.
-- A restarted kernel ends the requests of the previous one instead of leaving them pending.
+- A restarted kernel ends the requests of the previous one instead of leaving them pending. So does
+  a kernel that died and that nothing restarts, and a notebook connected to another kernel.
+- Results are kept on disk for 7 days, within limits, and survive a restart of the server.
+- Waiting cells can be edited, and removed several at once; an input is answered once.
+- `execute_reply_timeout` is 10 seconds instead of 60, and also covers a reply that comes without
+  the end of the outputs. After a lost reply the next cells run, unless the cell showed an error.
+- `clear_output(wait=True)` clears when the next output comes, and `update_display` updates the
+  cells of the notebook that show the display.
+- The history of a Loro room is cut when it is large.
+- A notebook file no longer disappears, or goes back to older outputs, when it is saved while it
+  is checked for changes. A save that failed is tried again.
+- The `kernel_error` of the execution events holds the names of the errors, not their messages.
 - The execution routes check the `kernels` and `contents` rights, and that the notebook runs on the
   kernel. A kernel of another server (`server` in the body) is refused.
 

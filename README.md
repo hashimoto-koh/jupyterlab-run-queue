@@ -154,6 +154,12 @@ updated in place, and what was typed in the room meanwhile stays. The room is ne
 replaced by the file. Open notebooks are checked every `loro_file_poll_interval`
 seconds (1 by default), and again whenever they are saved.
 
+A Loro document holds every value it ever had: ten runs of a cell that shows an image are ten
+images. When a room is larger than `loro_history_limit`, and most of it is history, it starts
+again from a recent version. The history goes to files for up to `result_lifetime`. A page that
+was disconnected meanwhile catches up from them. If it was also edited meanwhile, its edits are
+merged cell by cell and it asks to be reloaded; if the files are gone, they are not merged.
+
 ### In JupyterLab
 
 The server writes its backend to the page (`runQueueCollaborationBackend`), and the
@@ -195,14 +201,22 @@ browser console the ones that were already active. Disable those with
 | Setting (`c.RunQueueApp.…`) | Default | |
 | --- | --- | --- |
 | `collaboration_backend` | `loro` | `loro` or `yjs` |
-| `execute_reply_timeout` | `60.0` | Seconds to wait for the reply of a cell once its kernel is idle; `0` waits forever |
+| `execute_reply_timeout` | `10.0` | Seconds the reply of a cell and the end of its outputs may come apart before one is taken for lost; `0` waits forever |
 | `document_timeout` | `2.0` | Seconds a cell waits for its notebook to open; past them it runs, and its outputs are in its result only |
 | `epoch_lifetime` | `600.0` | Seconds a batch or a stop can be sent again without being done twice |
-| `max_result_bytes` | `1000000000` | Bytes of results kept in memory per kernel, the oldest ones forgotten first |
+| `max_queued_requests` | `1000` | Cells that may wait for one kernel |
+| `max_queued_bytes` | 16 MiB | Bytes of code that may wait for one kernel |
+| `max_operations`, `max_operation_bytes` | `100000`, 32 MiB | What is remembered per kernel to answer operations sent again |
+| `results_dir` | Jupyter data dir | Where the results are kept |
+| `result_lifetime` | 7 days | Seconds a result is kept |
+| `max_result_bytes`, `max_total_result_bytes` | 1 GB, 5 GB | Bytes of results kept per kernel and in all, the oldest ones forgotten first |
+| `min_free_bytes` | 2 GB | Space left free on the disk of the results |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
 | `loro_save_delay` | `1.0` | Seconds of quiet before a room is saved to its file |
 | `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks at save only |
 | `loro_output_flush_interval` | `0.016` | Least time between two updates carrying a running cell's outputs; `0` sends one per turn of the event loop |
+| `loro_history_limit` | 32 MiB | Size of a Loro room above which its history is cut; `0` keeps it all |
+| `loro_history_max_bytes` | 512 MiB | History kept per room once it was cut |
 | `loro_room_idle_timeout` | `60.0` | Seconds a room nobody is connected to stays in memory |
 
 ## Uninstall
@@ -356,6 +370,9 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 | `GET /kernels/{kernel}/batches/{batch_id}?document_id=` | How that was answered |
 | `DELETE /kernels/{kernel}/queued/{request}?document_id=&generation=` | Take one request out before it starts |
 | `POST /kernels/{kernel}/stop-after-current` | Take every waiting request of the notebook out: `{document_id, generation, operation_id}` |
+| `PATCH /kernels/{kernel}/queued` | Change the code of cells that wait, all or none: `{document_id, generation, operation_id, cells: [{cell_id, code, tags?, requests: [{request_id, version}]}]}` |
+| `POST /kernels/{kernel}/queued/remove` | Take every waiting request of some cells out, all or none: the same without `code` |
+| `POST /kernels/{kernel}/requests/{request}/input` | Answer the input a request waits for, once: `{document_id, generation, input_id, value}` |
 | `GET /kernels/{kernel}/operations/{operation_id}?document_id=` | How that was answered |
 | `GET /kernels/{kernel}/results/{request}?document_id=` | State, outputs and execution number of a request |
 | `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from |
@@ -368,7 +385,18 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   `POST /api/kernels/{kernel}/interrupt` does that.
 - A cell that fails skips the ones queued behind it for the same notebook, not those of other
   notebooks on the kernel. One tagged `raises-exception` skips nothing.
-- Reading a result does not consume it. Results are in memory: they are lost when the server stops.
+- `PATCH` and `queued/remove` name every waiting request of a cell with its version, as the queue
+  shows them. If another page changed the queue since, nothing changes and the answer is `409`.
+- A full queue is answered `429`, with `Retry-After`. Cells can still be taken out.
+- A request ends `succeeded`, `failed`, `interrupted`, `cancelled` (taken out, or its kernel or
+  notebook went away before it ran), `skipped` (after a failure) or `lost` (it was sent, and what
+  became of it is not known). A lost request is never run again by itself.
+- `outputs_incomplete` says that the kernel did not confirm the end of the outputs.
+- Reading a result does not consume it. Results are written to `results_dir`, readable by their
+  owner only, and are still there after the server restarts. They hold the outputs, and the first
+  line of the code. `saved` and `save_problem` (`low_space`, `write_failed`) say whether one is on
+  disk. One that was forgotten is answered `410` with its `cause`, and is listed under `expired`.
+- The queue is not kept: a cell that waits when the server stops does not run.
 - Reading takes the `read` and `execute` rights on `kernels` and `read` on `contents`; the rest also
   takes `write` on `contents`. The notebook must have a session on the kernel.
 

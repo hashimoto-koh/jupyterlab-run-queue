@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import secrets
+import signal
 import statistics
 import sys
 import threading
@@ -34,9 +36,9 @@ V1 = "run-queue/v1/"
 class QueueServer(Server):
     """A server its clients log in to with a token, or with a password and cookies."""
 
-    def __init__(self, port, backend, auth):
+    def __init__(self, port, backend, auth, extra=()):
         self.auth, self.password = auth, secrets.token_hex(12)
-        extra = [f"--RunQueueApp.collaboration_backend={backend}"]
+        extra = [f"--RunQueueApp.collaboration_backend={backend}", *extra]
         if auth == "password":
             from jupyter_server.auth import passwd
 
@@ -53,6 +55,16 @@ class QueueServer(Server):
             return self.http.get(self.url + "status", timeout=2).ok
         except requests.ConnectionError:
             return False
+
+    def stop_kernels(self):
+        """Stop the kernels a killed server left: those with a file in its runtime folder."""
+        ours = str(self.home / "runtime")
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if ours in (proc / "cmdline").read_text():
+                    os.kill(int(proc.name), signal.SIGKILL)
+            except (OSError, ValueError):
+                continue
 
     def client(self):
         http = requests.Session()
@@ -246,6 +258,9 @@ def scenario_auth(s):
     changes = [
         ("POST", kernel + "batches", None, batch),
         ("POST", kernel + "stop-after-current", None, nb.body("operation_id", view)),
+        ("PATCH", kernel + "queued", None, nb.body("operation_id", view, cells=[])),
+        ("POST", kernel + "queued/remove", None, nb.body("operation_id", view, cells=[])),
+        ("POST", kernel + f"requests/{done}/input", None, nb.body("operation_id", view, value="x")),
         ("DELETE", kernel + f"queued/{done}", q, None),
         ("POST", f"kernels/{nb.kernel_id}/execute", None, {"code": mark("X")}),
         ("POST", f"kernels/{nb.kernel_id}/input", None, {"input": "x"}),
@@ -312,6 +327,142 @@ def scenario_batch(s, count=500):
     }
     assert out["accept_max_ms"] <= 250, out
     assert size <= 256 * 1024, out
+    return out
+
+
+def scenario_restart(s):
+    """T08: the server stops, or is killed, with a cell that runs and one that waits."""
+    out = {}
+    for how in ("SIGTERM", "SIGKILL"):
+        path = f"{how}.ipynb"
+        nb = open_notebook(s, cell("A", "a"), cell("B", "b"), cell("C", "c"), path=path)
+        a = nb.submit(("A", mark(f"{how}-A ", "'kept'")))[0]
+        before = nb.ended(a)
+        until("saved", lambda nb=nb, a=a: nb.result(a)["saved"])
+        b, c = nb.submit(("B", gate(f"{how}-B ")), ("C", mark(f"{how}-C ")))
+        until("B", lambda how=how: f"{how}-B" in s.order())
+        s.proc.send_signal(getattr(signal, how))
+        s.proc.wait(30)
+        if how == "SIGKILL":
+            # Nobody is left to stop the kernels of that server.
+            s.stop_kernels()
+        s.start()
+        until("server", s._up)
+        room = open_notebook_again(s, nb)
+        by_document = f"{V1}documents/{nb.document_id.removeprefix('json:notebook:')}/results"
+        states = {r["request_id"]: r["state"] for r in s.call("GET", by_document).json()["results"]}
+        kept = s.call("GET", f"{by_document}/{a}").json()
+        assert kept["outputs"] == before["outputs"]
+        assert room.queue()["requests"] == []
+        d = room.submit(("A", mark(f"{how}-D ")))[0]
+        assert room.ended(d)["state"] == "succeeded"
+        assert f"{how}-C" not in s.order()
+        assert s.order().count(f"{how}-B") == 1
+        out[how] = [states.get(r) for r in (a, b, c)]
+    assert out == {
+        "SIGTERM": ["succeeded", "lost", "cancelled"],
+        # What was not over is not known: there is no result, and no second run.
+        "SIGKILL": ["succeeded", None, None],
+    }, out
+    return out
+
+
+def open_notebook_again(s, nb):
+    """The notebook, on the kernel a page would start for it."""
+    kernel_id = s.session(nb.path)["kernel"]["id"]
+    if s.backend == "loro":
+        s.call("PUT", f"loro/session/{nb.path}", {})
+    return Notebook(s, nb.path, kernel_id, nb.document_id)
+
+
+def folder_bytes(folder, pattern):
+    return sum(p.stat().st_size for p in folder.rglob(pattern))
+
+
+def scenario_images(s, rounds=12, count=10, size=1_000_000):
+    """T10: a cell that shows ten images, run again and again."""
+    nb = open_notebook(s, cell("A", "a"))
+    code = (
+        "import os, base64\nfrom IPython.display import display\n"
+        f"for _ in range({count}): display({{'image/png': base64.b64encode(os.urandom({size * 3 // 4})).decode()}}, raw=True)"
+    )
+    data = s.home / "data" / "jupyterlab_run_queue"
+    rss, snapshots, times = [], [], []
+    for _ in range(rounds):
+        t = time.perf_counter()
+        done = nb.ended(nb.submit(("A", code))[0])
+        times.append(time.perf_counter() - t)
+        assert (done["state"], len(done["outputs"])) == ("succeeded", count)
+        last = done["outputs"][-1]["data"]["image/png"]
+        until("saved", lambda last=last: saved_image(s, nb.path) == last, 30)
+        rss.append(s.rss()["VmRSS"] * 1024)
+        snapshots.append(sum(p.stat().st_size for p in data.glob("*/*.loro")))
+    until(
+        "written", lambda: nb.result(done["request_id"])["saved"] and not list(data.rglob("*.tmp"))
+    )
+    results = folder_bytes(data, "results/*.json")
+    out = {
+        "rounds": rounds,
+        "shown_MB": round(count * size / 1e6),
+        "notebook_MB": round((s.root / nb.path).stat().st_size / 1e6, 1),
+        "room_MB_max": round(max(snapshots) / 1e6, 1),
+        "room_MB_last": round(snapshots[-1] / 1e6, 1),
+        "history_MB": round(folder_bytes(data, "history/*/*.loro") / 1e6, 1),
+        "results_MB": round(results / 1e6, 1),
+        "rss_MB": [round(r / 1e6) for r in rss],
+        "run_p50_s": round(statistics.median(times), 2),
+    }
+    if s.backend == "loro":
+        assert max(snapshots) < 80e6, out
+    return out
+
+
+def saved_image(s, path):
+    outputs = s.disk(path).get("A", {}).get("outputs") or [{}]
+    return "".join(outputs[-1].get("data", {}).get("image/png", ""))
+
+
+def scenario_pages(s, rounds=60):
+    """T09: pages that come, run a cell, and go."""
+    nb = open_notebook(s, cell("A", "a"))
+    header = [f"Authorization: token {s.token}"]
+    ws = s.url.replace("http", "ws", 1)
+    room = f"loro/ws/notebook/{nb.document_id}"
+
+    def visit():
+        sockets = [
+            websocket.create_connection(ws + route, header=header, timeout=10)
+            for route in (f"kernels/{nb.kernel_id}/channels", room)[
+                : 2 if s.backend == "loro" else 1
+            ]
+        ]
+        (request,) = nb.submit(("A", "print('x' * 1000)"))
+        for socket in sockets:
+            socket.close()
+        s.http.close()
+        assert nb.ended(request)["state"] == "succeeded"
+
+    def used():
+        s.http.close()
+        until("closed", lambda: s.call("GET", f"kernels/{nb.kernel_id}").json()["connections"] == 0)
+        time.sleep(1.5)
+        proc = Path("/proc") / str(s.proc.pid)
+        return {
+            "fds": len(list((proc / "fd").iterdir())),
+            "threads": len(list((proc / "task").iterdir())),
+            "rss_MB": round(s.rss()["VmRSS"] / 1e3, 1),
+        }
+
+    for _ in range(10):
+        visit()
+    before = used()
+    for _ in range(rounds):
+        visit()
+    after = used()
+    out = {"rounds": rounds, "before": before, "after": after}
+    assert after["fds"] - before["fds"] <= 3, out
+    assert after["threads"] - before["threads"] <= 3, out
+    assert after["rss_MB"] - before["rss_MB"] <= 20, out
     return out
 
 

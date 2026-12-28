@@ -116,7 +116,7 @@ class Server:
         self.token = secrets.token_hex(24)
         self.origin = f"http://127.0.0.1:{port}"
         self.url = self.origin + base + "api/"
-        env = {
+        self.env = {
             "PATH": os.environ["PATH"],
             "HOME": str(self.home),
             "PYTHONNOUSERSITE": "1",
@@ -128,22 +128,27 @@ class Server:
             "JUPYTER_RUNTIME_DIR": str(self.home / "runtime"),
         }
         self.log = (self.home / "server.log").open("w")
+        self.command = [
+            sys.executable,
+            "-m",
+            "jupyter",
+            "server",
+            "--no-browser",
+            "--ServerApp.ip=127.0.0.1",
+            f"--ServerApp.port={port}",
+            "--ServerApp.port_retries=0",
+            f"--ServerApp.base_url={base}",
+            f"--Extension.collaboration_backend={backend}",
+            *extra,
+        ]
+        self.start()
+
+    def start(self):
+        """Start the server, again on the same files if it ran before."""
         self.proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "jupyter",
-                "server",
-                "--no-browser",
-                "--ServerApp.ip=127.0.0.1",
-                f"--ServerApp.port={port}",
-                "--ServerApp.port_retries=0",
-                f"--ServerApp.base_url={base}",
-                f"--Extension.collaboration_backend={backend}",
-                *extra,
-            ],
+            self.command,
             cwd=self.root,
-            env=env,
+            env=self.env,
             stdout=self.log,
             stderr=self.log,
             start_new_session=True,

@@ -15,6 +15,9 @@ python tools/queue/live_api.py race --port 18952 --auth password
 | `race` | Removals and stops sent around the moment a request starts, 150 times: what was removed did not run, everything else ran once, and nothing was interrupted |
 | `auth` | Every route without a login, and with a cookie but no XSRF token |
 | `batch` | Time to queue 500 cells, and size of the list |
+| `restart` | The server stops, then is killed, with a cell that runs and one that waits: the results are still there, and nothing runs again |
+| `images` | A cell that shows ten images of 1 MB, twelve times: size of the room, of its history and of the results, and memory |
+| `pages` | Seventy pages that connect, run a cell and leave: open files, threads and memory of the server |
 
 `--backend yjs` needs the `yjs` extra. No page has the notebook open in `leave`, so with Yjs the
 outputs are in the results only.
