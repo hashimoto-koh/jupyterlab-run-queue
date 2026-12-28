@@ -4,6 +4,7 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
+import { followOutputUpdates } from '../loro/outputUpdates';
 import { addUndoEvents } from '../loro/undoEvents';
 import { LoroNotebookProvider } from '@datalayer/loro-sync/jupyter';
 import { isLoroCell, LoroNotebook } from '@datalayer/nbmodel/jupyter';
@@ -687,5 +688,82 @@ describe('the undo of a cell operation', () => {
       ['redo', undefined]
     ]);
     notebook.dispose();
+  });
+});
+
+describe('an output the server changes in place', () => {
+  it('is told to JupyterLab with what follows it, once', async () => {
+    const server = new LoroNotebook();
+    const page = new LoroNotebook();
+    followOutputUpdates(page);
+    const text = (value: string) => ({
+      output_type: 'display_data' as const,
+      metadata: {},
+      data: { 'text/plain': value }
+    });
+    const stream = {
+      output_type: 'stream' as const,
+      name: 'stdout',
+      text: 'x'
+    };
+    server.insertCell(0, {
+      id: 'A',
+      cell_type: 'code',
+      source: 'a',
+      outputs: [stream, text('first'), { ...stream, name: 'stderr' }]
+    });
+    // As the output area of JupyterLab does.
+    let shown: any[] = [];
+    let told = 0;
+    const sync = async () => {
+      server.doc.commit();
+      page.doc.import(
+        server.doc.export({ mode: 'update', from: page.doc.version() })
+      );
+      await new Promise(resolve => setTimeout(resolve));
+    };
+    await sync();
+    const cell = page.cells[0] as any;
+    shown = [...cell.getOutputs()];
+    cell.changed.connect((_: unknown, { outputsChange }: any) => {
+      told += outputsChange ? 1 : 0;
+      let at = 0;
+      for (const item of outputsChange ?? []) {
+        at += item.retain ?? 0;
+        shown.splice(at, item.delete ?? 0);
+        shown.push(...(item.insert ?? []));
+      }
+    });
+    const outputs = (server.cells[0] as any).outputList;
+
+    outputs.get(1).set('data', { 'text/plain': 'second' });
+    await sync();
+    expect(shown).toEqual([
+      stream,
+      text('second'),
+      { ...stream, name: 'stderr' }
+    ]);
+    expect(told).toBe(1);
+
+    // Changed in the batch that adds another, and one that is only added.
+    outputs.get(1).set('data', { 'text/plain': 'third' });
+    (server.cells[0] as any).updateOutputs(3, 3, [text('new')]);
+    await sync();
+    expect(shown).toEqual(cell.getOutputs());
+    expect(shown.map(o => o.data?.['text/plain'])).toEqual([
+      undefined,
+      'third',
+      undefined,
+      'new'
+    ]);
+    told = 0;
+    (server.cells[0] as any).updateOutputs(4, 4, [text('newer')]);
+    await sync();
+    expect(told).toBe(1);
+
+    outputs.get(1).set('data', { 'text/plain': 'closed' });
+    page.dispose();
+    await sync();
+    server.dispose();
   });
 });

@@ -589,6 +589,12 @@ async def test_an_output_is_replaced_in_place(make_shared_cell) -> None:
     assert shared_cell.outputs() == [stream, new]
     assert handle.gone() is False
 
+    # What follows it stays behind it, and a stream still grows.
+    handle.append_output(stream)
+    handle.replace_output(1, old)
+    handle.append_stream_text("2\n")
+    assert shared_cell.outputs() == [stream, old, {**stream, "text": "1\n2\n"}]
+
 
 def test_an_input_request_may_hold_more_than_expected() -> None:
     """IJulia adds a `status`."""

@@ -151,9 +151,15 @@ class YCellHandle:
 
     def replace_output(self, index: int, output: dict[str, t.Any]) -> None:
         outputs = self._ycell["outputs"]
-        if 0 <= index < len(outputs):
+        count = len(outputs)
+        if 0 <= index < count:
+            # JupyterLab shows an output it is told of last, wherever it is:
+            # those that follow are written again.
+            following = [self.get_output(i) for i in range(index + 1, count)]
             with outputs.doc.transaction():
-                outputs[index] = output
+                del outputs[index:]
+                for each in (output, *following):
+                    self.append_output(each)
 
     def append_output(self, output: dict[str, t.Any]) -> None:
         outputs = self._ycell["outputs"]
