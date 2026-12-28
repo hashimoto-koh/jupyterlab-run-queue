@@ -36,15 +36,7 @@ for i in tqdm(range(100)):
     time.sleep(0.1)  # Simulate long-running process
 ```
 
-We are working to make it work with ipywidgets as well.
-
-```py
-from tqdm.notebook import tqdm
-import time
-
-for i in tqdm(range(100)):
-    time.sleep(0.5)  # Simulate long-running process
-```
+`tqdm.notebook` and other widgets work too, within [limits](#widgets).
 
 ## Requirements
 
@@ -55,6 +47,19 @@ for i in tqdm(range(100)):
   lets a room follow its notebook when it is renamed.
 - With the Yjs backend (see below): `jupyter-collaboration`.
 
+What it was tested with, on Linux with Chromium. Other versions may work.
+
+| | |
+| --- | --- |
+| Python, JupyterLab, Jupyter Server | 3.12, 4.7.0, 2.21.3 |
+| Python kernel | ipykernel 7.4.0 |
+| Julia kernel | IJulia 1.34.5, with Julia 1.11.9 and 1.13.5 |
+| Widgets | ipywidgets 8.1.9 |
+| Other extensions | `jupyterlab-execute-time` 3.4.0, `jupyterlab-cell-flash` 0.4.0, `jupyterlab-freeze` 0.1.2, `jupyterlab-unfold` 0.3.4 |
+
+It goes by the messages of the kernel and sends it no code of its own, so other kernels should work
+too. Jupyter Notebook 7 was not tested.
+
 ## Install
 
 From a checkout, with Node.js installed:
@@ -63,7 +68,17 @@ From a checkout, with Node.js installed:
 pip install ".[lab]"
 ```
 
-For API-only use, `pip install .` is enough.
+This brings JupyterLab. Where it is already installed, and for API-only use, `pip install .` is
+enough. A wheel made with `python -m build` installs without Node.js.
+
+Both extensions are enabled by the installation. Restart the server, reload the page, and check with
+`jupyter server extension list` and `jupyter labextension list`. To turn the extension off without
+removing it, and on again:
+
+```bash
+jupyter labextension disable jupyterlab-run-queue
+jupyter labextension enable jupyterlab-run-queue
+```
 
 ### Beside other extensions
 
@@ -80,7 +95,10 @@ a cell shows this command instead.
 jupyter server extension disable jupyter_server_nbmodel
 ```
 
-Uninstalling this package gives JupyterLab its own executor back.
+Uninstalling or disabling this package gives JupyterLab its own executor back.
+
+With `jupyterlab-freeze`, a frozen cell is not run and keeps its outputs, as in JupyterLab. Without
+that extension a cell that was frozen runs.
 
 ### Coming from jupyter-server-nbmodel
 
@@ -92,6 +110,12 @@ Uninstalling this package gives JupyterLab its own executor back.
   neither read nor deleted: a room starts again from its `.ipynb` file. Save the notebooks,
   stop the server and close the JupyterLab pages before switching.
 - A `jupyter_server_nbmodel` entry left in the metadata of a cell is ignored.
+
+### Coming from jupyterlab-cell-queue
+
+There is nothing to move: its queue lived in the page. The commands have other names, under
+`run-queue:`. *Stop After Current Cell* is the same; the rest is under
+[Running cells](#running-cells).
 
 ### Renamed and replaced notebooks
 
@@ -160,12 +184,66 @@ that uses it. A server can also be set to shut down idle kernels (`MappingKernel
 off by default): the variables are then lost, and with `cull_busy` even a running cell is ended. The
 panel says so when that is set. This extension does not change those settings.
 
-What differs from JupyterLab's own execution:
+### Who may do what
+
+Running cells, taking them out, editing them and answering an input take the `write` right on
+`contents`, and `execute` on `kernels`. The rights are checked when a cell is queued. **What was
+queued runs to its end even if the right is withdrawn afterwards**, also with no page open, and
+writes its outputs to the notebook. To stop it, someone who still has the rights uses *Stop After
+Current Cell*, interrupts the kernel or shuts it down; so does whoever runs the server.
+
+### What is kept, and for how long
+
+| | Where | How long |
+| --- | --- | --- |
+| The notebook, with its outputs | The `.ipynb` file. With Loro it is saved by the server, page or no page; with Yjs while the shared document is open; otherwise when the page saves it | As long as the file |
+| The results: the outputs of each cell that ran, and the first line of its code | `results_dir`, one file each, readable by their owner only | 7 days, less when the limits on size or free space are reached |
+| The queue, and an input that is waited for | Memory of the server | Until the server stops |
+| Snapshots and history of the Loro rooms | `loro_snapshot_dir`, readable by their owner only | Snapshots stay; history as long as the results |
+
+**The outputs are on disk twice**, in the notebook and in the results: clearing the outputs of a cell
+does not delete its result. Stop the server and delete `results_dir` to be rid of them, or lower
+`result_lifetime`.
+
+**When the server stops**, the cells that wait do not run, and the one that ran is said to be lost.
+Results already saved can still be seen, under the cell or in the panel, whatever kernel they came
+from. Nothing is run again by itself.
+
+**When the notebook cannot be found or opened** while its cells run, for example because it was moved
+outside Jupyter, they run all the same, up to the last one. Their outputs are in the results, and
+are offered with *Show* under the cell, to who may read the notebook. A file that took the place of
+the notebook gets none of them.
+
+### When something went wrong
+
+| What you see | What to do |
+| --- | --- |
+| *Kept on the server* under a cell | The outputs did not reach the notebook. *Show* them, then *Put in the cell* |
+| A cell whose end is not known | Look at what it changed (files, variables) before running it again: it may have run in part or whole |
+| *being sent* that stays | The server does not answer. Keep the page open: the cells are sent once it is back. *Give up* in the notification to go on without them |
+| The queue is full | Nothing of that batch was queued. Run it again when there is room, or raise `max_queued_requests` |
+| A result is not kept any more | It was older than `result_lifetime`, or made room for others. Run the cell again if its outputs are needed |
+| A result could not be saved | The disk has less than `min_free_bytes` left, or cannot be written. Save the notebook elsewhere and make room |
+| The page asks to be reloaded | It was away for longer than the history goes back. Copy what you typed meanwhile, then reload |
+| The cells do not start | Another program may use the kernel, which the panel says. Interrupt or restart the kernel if it hangs |
+
+### What differs from JupyterLab's own execution
 
 - What a cell asks the page to do through the reply of the kernel is not done: `%load` and
   `%recall` do not fill a cell, `obj?` does not open the pager.
 - A notebook that is not shared (`yjs` without `jupyter-collaboration`) gets its outputs from the
   page. Cells that ended while it was closed offer them under the cell.
+- IJulia 1.34 has no way to update a display from another cell, so that was tested with ipykernel only.
+
+#### Widgets
+
+A widget lives in the kernel, and shows on any page as long as the kernel runs: also one that was
+made while no page was open. It is not guaranteed that a widget is as it was after a disconnection,
+and once the kernel is gone it does not show any more.
+
+What is printed inside an `Output` widget while a cell runs goes to the outputs of the cell, not into
+the widget. So `interact` shows its first output beside the widget, where it stays when the slider is
+moved; what is printed from then on goes into the widget.
 
 ## Collaboration backend: Loro or Yjs
 
@@ -190,8 +268,7 @@ JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND=yjs jupyter lab
 c.RunQueueApp.collaboration_backend = "yjs"
 ```
 
-With `yjs` everything behaves as before this flag existed; with `loro` the extension
-does not need `jupyter-collaboration` at all.
+With `loro` the extension does not need `jupyter-collaboration` at all.
 
 With `yjs` a notebook is a shared document only while a page has it open, and for a minute
 after. The cells keep running, but what they print later is not in the notebook: it is in
@@ -295,6 +372,8 @@ To remove the extension, execute:
 ```bash
 pip uninstall jupyterlab_run_queue
 ```
+
+The results and the Loro snapshots stay in Jupyter's data directory (`jupyter --data-dir`).
 
 ## Troubleshoot
 
@@ -405,7 +484,8 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   takes `write` on `contents`. The notebook must have a session on the kernel.
 
 The older routes under `/api/kernels/{kernel}` (`execute`, `requests/{request}`, `input`) go
-through the same queue. The JupyterLab extension no longer uses them.
+through the same queue, with the same rights. They are deprecated: the JupyterLab extension no
+longer uses them, and a later version will remove them.
 
 ---
 
@@ -560,12 +640,11 @@ See [RELEASE](RELEASE.md)
 
 ---
 
-<div align="center">
+## Credits
 
-**If this project is helpful to you, please give us a ⭐️**
-
-Made with ❤️ by [Datalayer](https://datalayer.ai)
-
-<img src="https://assets.datalayer.tech/datalayer-25.svg" alt="Datalayer Logo" width="200"/>
-
-</div>
+JupyterLab Run Queue is built on
+[`jupyter-server-nbmodel`](https://github.com/datalayer/jupyter-server-nbmodel) by
+[Datalayer](https://datalayer.ai), and its panel comes from
+[`jupyterlab-cell-queue`](https://github.com/quietuseful/jupyterlab-cell-queue) by its
+contributors. All three are under the BSD-3-Clause license: see [LICENSE](LICENSE),
+[LICENSE-jupyterlab-cell-queue](LICENSE-jupyterlab-cell-queue) and [UPSTREAM.md](UPSTREAM.md).

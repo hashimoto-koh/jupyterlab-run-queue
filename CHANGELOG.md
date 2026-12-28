@@ -49,6 +49,18 @@
   cell no longer holds a `requestUrl`.
 - With the Loro backend the server disables the notebook plugins of `jupyter-collaboration` in the
   pages it serves: they opened the notebook in a room of their own.
+- An input asked by IJulia (`readline()`) reaches the page: the server failed on a field it did not
+  expect.
+- With `jupyterlab-freeze`, frozen cells do not run.
+- A display that is updated (`update_display`) changes on the open pages too, not only in the
+  notebook, and stays before the outputs that follow it.
+- With `outputRecovery`, the outputs of a running cell are not doubled when the shared notebook is only
+  a little late: the page writes them once nothing has come for two seconds.
+- The `lab` extra no longer installs `jupyter-docprovider` and `jupyter-server-ydoc`, which only the
+  Yjs backend needs: they are in the `yjs` extra.
+- The Loro snapshots and history are readable by their owner only.
+- The version is 0.4.0. The routes under `/api/kernels` (`execute`, `requests`, `input`) are
+  deprecated.
 - The `kernel_error` of the execution events holds the names of the errors, not their messages.
 - The execution routes check the `kernels` and `contents` rights, and that the notebook runs on the
   kernel. A kernel of another server (`server` in the body) is refused.
