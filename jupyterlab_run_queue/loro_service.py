@@ -408,6 +408,7 @@ class LoroRoomService:
     ):
         self.contents_manager = contents_manager
         self._file_id_manager = file_id_manager
+        self._warned_no_file_ids = False
         self.file_poll_interval = file_poll_interval
         self.store = ContentsRoomStore(contents_manager, self.path_of, snapshot_dir)
         self.store.merge_live = self._merge_live
@@ -440,6 +441,13 @@ class LoroRoomService:
                 msg = f"Notebook {path!r} does not exist"
                 raise FileNotFoundError(msg)
             return file_id, file_id
+        if not self._warned_no_file_ids:
+            self._warned_no_file_ids = True
+            get_logger().warning(
+                "jupyter_server_fileid is not enabled: the room of a notebook follows its "
+                "path, not the file when it is renamed. Run `jupyter server extension enable "
+                "jupyter_server_fileid`, then restart the server."
+            )
         return path_room_id(path), None
 
     def find_room_id(self, path: str) -> str | None:

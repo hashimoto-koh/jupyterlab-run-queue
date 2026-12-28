@@ -24,6 +24,7 @@ dependencies = [
     "jupyter-kernel-client",
     "jupyter_client",
     "jupyter_server>=2.0.1,<3",
+    "jupyter-server-fileid>=0.10,<1",
     "loro>=1.10",
     "loro-sync>=2.0.0",
     "nbmodel>=2.0.0",
@@ -51,7 +52,6 @@ test = [
   "pytest-timeout",
   "pytest-forked>=1.7.5",
   "jupyter-server-ydoc[test]",
-  "jupyter-server-fileid",
 ]
 lint = [
   "mdformat",
