@@ -23,7 +23,7 @@ import json
 import os
 import typing as t
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from jupyter_core.utils import ensure_async
@@ -225,6 +225,12 @@ class FileState:
     last_modified: str | None = None
     #: The notebook as the room and the file last agreed on it.
     base: dict[str, t.Any] | None = None
+    #: What is being written to the file, or was when writing it failed: it may
+    #: be there, and is not a change made by someone else.
+    writing: dict[str, t.Any] | None = None
+    #: Held to read or write the file. Jupyter Server writes a notebook in
+    #: place, and who reads it half written moves it aside as invalid.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class ContentsRoomStore:
@@ -335,6 +341,10 @@ class ContentsRoomStore:
         state = self.states.get(room_id)
         if state is None:
             return None
+        async with state.lock:
+            return await self._external_change(room_id, state)
+
+    async def _external_change(self, room_id: str, state: FileState) -> dict[str, t.Any] | None:
         path = self.path_of(room_id)
         modified = await self.last_modified(path)
         if modified is None or (modified == state.last_modified and path == state.path):
@@ -345,6 +355,9 @@ class ContentsRoomStore:
             return None
         incoming, state.last_modified = read
         state.path = path
+        if state.writing is not None and same_content(state.writing, incoming):
+            state.base = state.writing
+            return None
         if state.base is not None and same_content(state.base, incoming):
             # Rewritten or touched, with the same content.
             return None
@@ -419,19 +432,25 @@ class ContentsRoomStore:
         A file that something else changed meanwhile is first merged into the
         room, and what is written is the merge: neither side is overwritten.
         """
-        path = self.path_of(room_id)
-        state = self.states.setdefault(room_id, FileState(path))
-        incoming = await self.external_change(room_id)
+        state = self.states.setdefault(room_id, FileState(self.path_of(room_id)))
+        async with state.lock:
+            await self._save(room_id, state, data)
+
+    async def _save(self, room_id: str, state: FileState, data: dict[str, t.Any]) -> None:
+        incoming = await self._external_change(room_id, state)
         if incoming is not None and self.merge_live is not None:
             merged = self.merge_live(room_id, state.base, incoming)
             if merged is not None:
                 data = merged
+        # It may have been renamed meanwhile.
+        path = self.path_of(room_id)
+        state.writing = data
         model = await ensure_async(
             self.contents_manager.save({"type": "notebook", "format": "json", "content": data}, path)
         )
         state.path = path
         state.last_modified = _stamp(model.get("last_modified"))
-        state.base = data
+        state.base, state.writing = data, None
         await self._write_stamp(room_id, state)
 
     def forget(self, room_id: str) -> None:

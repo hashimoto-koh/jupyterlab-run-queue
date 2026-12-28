@@ -26,6 +26,8 @@ from jupyterlab_run_queue.handlers import (
 from jupyterlab_run_queue.log import get_logger
 from jupyterlab_run_queue.queue_handlers import queue_routes
 from jupyterlab_run_queue.resolver import BACKEND_LORO, BACKENDS
+from jupyterlab_run_queue.result_store import ResultStore
+from jupyterlab_run_queue.run_queue import Limits
 
 RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
 
@@ -38,11 +40,13 @@ BACKEND_ENV = "JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND"
 
 STOP_TIMEOUT = 3
 
+#: The events Jupyter Server emits when a kernel is started, interrupted, restarted…
+KERNEL_ACTIONS = "https://events.jupyter.org/jupyter_server/kernel_actions/v1"
+
 REQUEST_ID_REGEX = r"(?P<request_id>\w+-\w+-\w+-\w+-\w+)"
 
 
 class RunQueueApp(ExtensionApp):
-
     name = "jupyterlab_run_queue"
 
     collaboration_backend = Enum(
@@ -108,13 +112,12 @@ class RunQueueApp(ExtensionApp):
     )
 
     execute_reply_timeout = Float(
-        60,
+        10,
         config=True,
         help=(
-            "Seconds to wait for a cell's execute reply once the kernel has gone idle. "
-            "The kernel sends the reply before going idle, so a reply still missing is "
-            "lost: the request fails and the kernel's queue carries on with a new client. "
-            "The clock starts at idle, so long-running cells are unaffected. 0 waits forever."
+            "Seconds the reply of a cell and the end of its outputs may come apart. A kernel "
+            "sends both when the cell ends: one still missing then was lost, and the queue "
+            "carries on with a new client. Long-running cells are unaffected. 0 waits forever."
         ),
     )
 
@@ -136,14 +139,85 @@ class RunQueueApp(ExtensionApp):
         ),
     )
 
+    max_queued_requests = Int(
+        1000, config=True, help="Cells that may wait for one kernel, the running one included."
+    )
+
+    max_queued_bytes = Int(
+        16 * 1024 * 1024, config=True, help="Bytes of code that may wait for one kernel."
+    )
+
+    max_operations = Int(
+        100_000,
+        config=True,
+        help=(
+            "Operations remembered for each kernel during `epoch_lifetime`. More are refused "
+            "until the first ones are not remembered any more."
+        ),
+    )
+
+    max_operation_bytes = Int(
+        32 * 1024 * 1024, config=True, help="Bytes those operations may take, for each kernel."
+    )
+
+    results_dir = Unicode(
+        "",
+        config=True,
+        help=(
+            "Directory of the results of the executions, readable by its owner only. By "
+            "default a directory of Jupyter's data directory, one per server root."
+        ),
+    )
+
+    result_lifetime = Float(
+        7 * 24 * 3600, config=True, help="Seconds the results of the executions are kept."
+    )
+
     max_result_bytes = Int(
         1_000_000_000,
         config=True,
         help=(
-            "Bytes of results kept in memory for each kernel. The oldest ones are forgotten "
-            "first; the notebooks keep their outputs."
+            "Bytes of results kept for each kernel. The oldest ones are forgotten first; the "
+            "notebooks keep their outputs."
         ),
     )
+
+    max_total_result_bytes = Int(
+        5_000_000_000, config=True, help="Bytes of results kept for all the kernels."
+    )
+
+    min_free_bytes = Int(
+        2_000_000_000,
+        config=True,
+        help=(
+            "Bytes to leave free on the disk of the results. A result that would leave less is "
+            "kept in memory only, and says so."
+        ),
+    )
+
+    loro_history_limit = Int(
+        32 * 1024 * 1024,
+        config=True,
+        help=(
+            "Bytes of a Loro room above which its history is cut, when most of it is history: "
+            "outputs that were replaced stay in it. 0 never cuts it."
+        ),
+    )
+
+    loro_history_max_bytes = Int(
+        512 * 1024 * 1024,
+        config=True,
+        help=(
+            "Bytes of history kept for each Loro room once it was cut, for the pages that were "
+            "disconnected meanwhile. It is kept for `result_lifetime` at most."
+        ),
+    )
+
+    def _data_dir(self) -> Path:
+        """Where this extension keeps files, for this server root."""
+        root_dir = os.path.abspath(self.serverapp.root_dir)
+        name = hashlib.sha256(root_dir.encode("utf-8")).hexdigest()[:16]
+        return Path(jupyter_data_dir()) / "jupyterlab_run_queue" / name
 
     def _yjs_resolver(self):
         from jupyterlab_run_queue.resolver import YjsDocumentResolver
@@ -161,11 +235,7 @@ class RunQueueApp(ExtensionApp):
     def _loro_service(self):
         from jupyterlab_run_queue.loro_service import LoroRoomService
 
-        snapshot_dir = self.loro_snapshot_dir
-        if not snapshot_dir:
-            root_dir = os.path.abspath(self.serverapp.root_dir)
-            name = hashlib.sha256(root_dir.encode("utf-8")).hexdigest()[:16]
-            snapshot_dir = str(Path(jupyter_data_dir()) / "jupyterlab_run_queue" / name)
+        snapshot_dir = self.loro_snapshot_dir or str(self._data_dir())
         settings = self.serverapp.web_app.settings
         return LoroRoomService(
             self.serverapp.contents_manager,
@@ -176,6 +246,9 @@ class RunQueueApp(ExtensionApp):
             file_poll_interval=self.loro_file_poll_interval,
             output_flush_interval=self.loro_output_flush_interval,
             idle_timeout=self.loro_room_idle_timeout,
+            history_limit=self.loro_history_limit,
+            history_max_bytes=self.loro_history_max_bytes,
+            history_max_age=self.result_lifetime,
         )
 
     def _conflicting_extensions(self) -> list[str]:
@@ -235,23 +308,38 @@ class RunQueueApp(ExtensionApp):
         web_settings.setdefault("page_config_data", {})["runQueueCollaborationBackend"] = (
             self.collaboration_backend
         )
+        documents = Documents(
+            # Looked up at each use: the file id extension may load after this one.
+            lambda: web_settings.get("file_id_manager"),
+            lambda: self.serverapp.session_manager,
+        )
         self._execution_stack = ExecutionStack(
             manager=self.settings["kernel_manager"],
             resolver=resolver,
             execute_reply_timeout=self.execute_reply_timeout,
             document_timeout=self.document_timeout,
             epoch_lifetime=self.epoch_lifetime,
-            max_result_bytes=self.max_result_bytes,
-        )
-        server_settings = self.serverapp.web_app.settings
-        options = {
-            "execution_stack": self._execution_stack,
-            # Looked up at each use: the file id extension may load after this one.
-            "documents": Documents(
-                lambda: server_settings.get("file_id_manager"),
-                lambda: self.serverapp.session_manager,
+            limits=Limits(
+                requests=self.max_queued_requests,
+                code_bytes=self.max_queued_bytes,
+                operations=self.max_operations,
+                operation_bytes=self.max_operation_bytes,
             ),
-        }
+            store=ResultStore(
+                Path(self.results_dir) if self.results_dir else self._data_dir() / "results",
+                max_age=self.result_lifetime,
+                max_kernel_bytes=self.max_result_bytes,
+                max_total_bytes=self.max_total_result_bytes,
+                min_free_bytes=self.min_free_bytes,
+            ),
+            moved=documents.moved,
+        )
+        if self.loro_service is not None:
+            self.loro_service.is_active = self._execution_stack.is_active
+        self.serverapp.event_logger.add_listener(
+            schema_id=KERNEL_ACTIONS, listener=self._on_kernel_action
+        )
+        options = {"execution_stack": self._execution_stack, "documents": documents}
         self.handlers.extend(queue_routes(options, _kernel_id_regex))
         self.handlers.extend(
             [
@@ -278,9 +366,17 @@ class RunQueueApp(ExtensionApp):
             ]
         )
 
+    async def _on_kernel_action(self, logger, schema_id: str, data: dict) -> None:
+        """Jupyter Server interrupted a kernel, for whoever asked it to."""
+        if data.get("action") == "interrupt" and data.get("status") != "error":
+            self._execution_stack.interrupted(data.get("kernel_id", ""))
+
     async def stop_extension(self):
         if getattr(self, "_execution_stack", None) is not None:
             get_logger().info("Disposing the execution stack…")
+            self.serverapp.event_logger.remove_listener(
+                schema_id=KERNEL_ACTIONS, listener=self._on_kernel_action
+            )
             await asyncio.wait_for(self._execution_stack.dispose(), timeout=STOP_TIMEOUT)
         if getattr(self, "loro_service", None) is not None:
             get_logger().info("Saving the Loro notebook rooms…")

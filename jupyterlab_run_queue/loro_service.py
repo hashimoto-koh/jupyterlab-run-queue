@@ -17,13 +17,14 @@ import base64
 import binascii
 import typing as t
 from contextlib import contextmanager
+from pathlib import Path
 
 from jupyter_core.utils import ensure_async
-from loro import LoroList, LoroMap, LoroText
 from loro_sync.kinds.notebook import NotebookHandler
 from loro_sync.protocol import ACCESS_UPDATE, ACCESS_VIEW, KIND_NOTEBOOK
 from loro_sync.rooms import (
     AdmissionRequest,
+    Connection,
     KindMismatch,
     Room,
     RoomLoadError,
@@ -36,7 +37,9 @@ from nbmodel import (
     NotebookModel,
 )
 
+from jupyterlab_run_queue.actions import EXECUTION_METADATA
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.loro_history import HistoryFiles, RoomHistory, release_memory
 from jupyterlab_run_queue.loro_store import (
     FILE_ORIGIN,
     ContentsRoomStore,
@@ -44,9 +47,13 @@ from jupyterlab_run_queue.loro_store import (
     normalize_notebook,
 )
 from jupyterlab_run_queue.resolver import BACKEND_LORO, CellHandle
+from loro import LoroList, LoroMap, LoroText
 
 #: Origin of the commits the server makes for an execution.
 SERVER_ORIGIN = "jupyterlab-run-queue"
+
+#: A notebook that could not be saved is tried again after this many save delays.
+SAVE_AGAIN = 5
 
 #: Key of the room's `state` map holding the room id.
 STATE_DOCUMENT_ID = "document_id"
@@ -87,15 +94,22 @@ class RoomWriter:
     def __init__(self, room: Room, flush_interval: float = 0.0):
         self.room = room
         self.flush_interval = flush_interval
-        self.model = NotebookModel(room.doc, origin=SERVER_ORIGIN)
-        # Never left: every commit of this model is made by `flush`.
-        self._batch = self.model.batch()
-        self._batch.__enter__()
+        #: How many documents the room had: its history may be cut.
+        self.generation = 0
+        self.bind()
         self._depth = 0
         self._timer: asyncio.Handle | None = None
         self._last_flush = 0.0
         #: How many times the writer committed.
         self.flushes = 0
+
+    def bind(self) -> None:
+        """Write into the document the room has now."""
+        self.model = NotebookModel(self.room.doc, origin=SERVER_ORIGIN)
+        # Never left: every commit of this model is made by `flush`.
+        self._batch = self.model.batch()
+        self._batch.__enter__()
+        self.generation += 1
 
     def touch(self) -> None:
         """Something was written outside a transaction: commit it soon."""
@@ -145,16 +159,25 @@ class LoroCellHandle:
         self.document_id = writer.room.id
         self._server = server
         self._writer = writer
-        self._tree = writer.model.tree
         self._node = node
-        data: LoroMap = self._tree.get_meta(node)
+        self._bind()
+        self._released = False
+
+    def _bind(self) -> None:
+        self._generation = self._writer.generation
+        self._tree = self._writer.model.tree
+        data: LoroMap = self._tree.get_meta(self._node)
         self._data = data
         self._outputs: LoroList = data.get("outputs").container
         self._metadata: LoroMap = data.get("metadata").container
-        self._released = False
 
     def _gone(self) -> bool:
+        if self._generation != self._writer.generation:
+            self._bind()
         return self._tree.is_node_deleted(self._node)
+
+    def gone(self) -> bool:
+        return self._gone()
 
     def transaction(self) -> t.ContextManager[None]:
         return self._writer.transaction()
@@ -166,10 +189,24 @@ class LoroCellHandle:
         self._writer.touch()
 
     def last_output(self) -> dict[str, t.Any] | None:
-        count = len(self._outputs)
-        if not count or self._gone():
+        return self.get_output(self.output_count() - 1)
+
+    def output_count(self) -> int:
+        return 0 if self._gone() else len(self._outputs)
+
+    def get_output(self, index: int) -> dict[str, t.Any] | None:
+        if not 0 <= index < self.output_count():
             return None
-        return self._outputs.get(count - 1).container.get_deep_value()
+        return self._outputs.get(index).container.get_deep_value()
+
+    def replace_output(self, index: int, output: dict[str, t.Any]) -> None:
+        if not 0 <= index < self.output_count():
+            return
+        entry = self._outputs.get(index).container
+        for key, value in output.items():
+            if entry.get(key) is None or entry.get(key).value != value:
+                entry.insert(key, value)
+        self._writer.touch()
 
     def append_output(self, output: dict[str, t.Any]) -> None:
         if self._gone():
@@ -255,6 +292,8 @@ class NotebookRoomServer(RoomServer):
         #: that left memory.
         self.on_open: t.Callable[[Room], None] | None = None
         self.on_evicted: t.Callable[[str], None] | None = None
+        #: Cuts the history of the rooms; None keeps it all.
+        self.history: RoomHistory | None = None
 
     async def open_room(self, kind: str, room_id: str) -> Room:
         room = await super().open_room(kind, room_id)
@@ -282,6 +321,41 @@ class NotebookRoomServer(RoomServer):
             writer = self._adopt(room)
         return writer
 
+    async def flush_room(self, room: Room, *, canonical: bool = True) -> None:
+        writer = self.writers.get(room.key)
+        if writer is not None and writer.room is room and not room.closed:
+            # What was written since the last turn of the event loop is saved too.
+            writer.flush()
+        try:
+            await super().flush_room(room, canonical=canonical)
+        except Exception:
+            self._save_again(room)
+            raise
+        if self.history is not None and not room.closed and await self.history.cut(room):
+            # What was saved is the long one.
+            await super().flush_room(room, canonical=False)
+
+    async def _autosave(self, room: Room) -> None:
+        await super()._autosave(room)
+        if room.canonical_dirty and not room.dirty:
+            # Only the snapshot was due.
+            self._save_again(room)
+
+    def _save_again(self, room: Room) -> None:
+        """Save a room later, though nothing changes it and nobody has it open."""
+        if room.closed:
+            return
+        room.dirty = True
+        if room._autosave_handle is None:
+            room._first_dirty_at = room.last_change_at
+            room._autosave_handle = room._loop.call_later(
+                SAVE_AGAIN * self.autosave_delay, room._autosave_due
+            )
+
+    def receive(self, connection: Connection, frame: bytes) -> None:
+        if self.history is None or not self.history.receive(connection, frame):
+            super().receive(connection, frame)
+
     async def evict(self, kind: str, room_id: str, **options: t.Any) -> bool:
         key = (kind, room_id)
         writer = self.writers.get(key)
@@ -291,8 +365,12 @@ class NotebookRoomServer(RoomServer):
         if key not in self.rooms:
             self.writers.pop(key, None)
             self._pins.pop(key, None)
+            if self.history is not None:
+                self.history.forget(room_id)
             if self.on_evicted is not None:
                 self.on_evicted(room_id)
+            if evicted:
+                await asyncio.to_thread(release_memory)
         return evicted
 
     close_room = evict
@@ -393,6 +471,11 @@ class LoroRoomService:
         output_flush_interval: the least time between two updates carrying
             kernel outputs; 0 sends one per turn of the event loop.
         idle_timeout: seconds a room nobody is connected to stays in memory.
+        history_limit: bytes of a room's snapshot above which its history is
+            cut; 0 keeps it all.
+        history_lag: seconds of history a room with pages connected keeps.
+        history_max_bytes: what the history that was cut may take, per room.
+        history_max_age: seconds it is kept, for the pages that were away.
     """
 
     def __init__(
@@ -405,6 +488,10 @@ class LoroRoomService:
         file_poll_interval: float = 1.0,
         output_flush_interval: float = 0.016,
         idle_timeout: float = 60.0,
+        history_limit: int = 0,
+        history_lag: float = 60.0,
+        history_max_bytes: int = 512 * 1024 * 1024,
+        history_max_age: float = 7 * 86400,
     ):
         self.contents_manager = contents_manager
         self._file_id_manager = file_id_manager
@@ -425,6 +512,19 @@ class LoroRoomService:
         )
         self.server.on_open = self._room_opened
         self.server.on_evicted = self.store.forget
+        #: Whether an execution request runs: a cell that says it does, and is
+        #: not one of them, was left so by a server that stopped.
+        self.is_active: t.Callable[[str], bool] = lambda request_id: False
+        if history_limit > 0:
+            self.server.history = RoomHistory(
+                HistoryFiles(Path(snapshot_dir) / "history", history_max_bytes, history_max_age),
+                limit=history_limit,
+                lag=history_lag,
+                flush=lambda room: self.server.writer(room).flush(),
+                rebind=lambda room: self.server.writer(room).bind(),
+                merge=self._merge_edits,
+                name=lambda room_id: self.store._file(room_id, "").name,
+            )
         self.resolver = LoroDocumentResolver(self)
         self._poller: asyncio.Task[None] | None = None
 
@@ -491,8 +591,32 @@ class LoroRoomService:
         if state is not None and state.base is None:
             # Loaded from its snapshot: that is what the file holds.
             state.base = normalize_notebook(room.export_canonical())
+        self._stop_abandoned(room)
         if self._poller is None and self.file_poll_interval > 0:
             self._poller = asyncio.get_running_loop().create_task(self._poll_files())
+
+    def _stop_abandoned(self, room: Room) -> None:
+        """No cell runs on the word of a server that stopped."""
+        writer = self.server.writer(room)
+        tree = writer.model.tree
+        for node in tree.children(writer.model.root_id) or []:
+            data = tree.get_meta(node)
+            state, metadata = data.get("execution_state"), data.get("metadata")
+            execution = metadata.container.get(EXECUTION_METADATA) if metadata else None
+            request = execution.value if execution is not None else None
+            request_id = request.get("requestId") if isinstance(request, dict) else None
+            running = state is not None and state.value == EXECUTION_RUNNING
+            if not (running or request_id) or (request_id and self.is_active(request_id)):
+                continue
+            with writer.transaction():
+                data.insert("execution_state", EXECUTION_IDLE)
+                if execution is not None:
+                    metadata.container.delete(EXECUTION_METADATA)
+
+    def _merge_edits(self, room: Room, base: dict, incoming: dict) -> None:
+        writer = self.server.writer(room)
+        with writer.transaction():
+            merge_notebook(writer.model, normalize_notebook(base), normalize_notebook(incoming))
 
     def _merge_live(
         self, room_id: str, base: dict[str, t.Any] | None, incoming: dict[str, t.Any]
@@ -534,4 +658,6 @@ class LoroRoomService:
         if self._poller is not None:
             self._poller.cancel()
             self._poller = None
+        if self.server.history is not None:
+            self.server.history.stop()
         await self.server.shutdown()

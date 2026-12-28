@@ -56,6 +56,11 @@ def room_websocket_handler(service: LoroRoomService) -> type:
             self.set_nodelay(True)
             return super().open(*args, **kwargs)
 
+        def log_exception(self, typ: t.Any, value: t.Any, tb: t.Any) -> None:
+            # Tornado's log has the address of the request, token included.
+            if not isinstance(value, tornado.web.HTTPError):
+                get_logger().error("A room connection failed.", exc_info=(typ, value, tb))
+
     return LoroRoomWebSocketHandler
 
 

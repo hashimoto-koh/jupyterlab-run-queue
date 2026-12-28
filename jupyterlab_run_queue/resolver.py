@@ -54,6 +54,14 @@ class CellHandle(t.Protocol):
         """The cell's last output as an nbformat dict (a stream's text as one
         string), None when it has none."""
 
+    def output_count(self) -> int: ...
+
+    def get_output(self, index: int) -> dict[str, t.Any] | None:
+        """An output as an nbformat dict, None when there is none at this index."""
+
+    def replace_output(self, index: int, output: dict[str, t.Any]) -> None:
+        """Put an output, not a stream, in place of another."""
+
     def append_output(self, output: dict[str, t.Any]) -> None:
         """Append an nbformat output."""
 
@@ -74,6 +82,9 @@ class CellHandle(t.Protocol):
 
     def delete_metadata(self, key: str) -> None:
         """Remove a metadata key; nothing happens when it is not there."""
+
+    def gone(self) -> bool:
+        """Whether the cell was removed from the document."""
 
     def release(self) -> None:
         """The execution is over: nothing more is written through this handle."""
@@ -127,11 +138,22 @@ class YCellHandle:
         del self._ycell["outputs"][:]
 
     def last_output(self) -> dict[str, t.Any] | None:
-        outputs = self._ycell["outputs"]
-        if not len(outputs):
+        return self.get_output(self.output_count() - 1)
+
+    def output_count(self) -> int:
+        return len(self._ycell["outputs"])
+
+    def get_output(self, index: int) -> dict[str, t.Any] | None:
+        if not 0 <= index < self.output_count():
             return None
-        last = outputs[-1]
-        return last.to_py() if hasattr(last, "to_py") else last
+        output = self._ycell["outputs"][index]
+        return output.to_py() if hasattr(output, "to_py") else output
+
+    def replace_output(self, index: int, output: dict[str, t.Any]) -> None:
+        outputs = self._ycell["outputs"]
+        if 0 <= index < len(outputs):
+            with outputs.doc.transaction():
+                outputs[index] = output
 
     def append_output(self, output: dict[str, t.Any]) -> None:
         outputs = self._ycell["outputs"]
@@ -181,6 +203,10 @@ class YCellHandle:
         metadata = self._ycell["metadata"]
         if key in metadata:
             del metadata[key]
+
+    def gone(self) -> bool:
+        # A type that left its document takes no more writes: they raise.
+        return False
 
     def release(self) -> None:
         pass

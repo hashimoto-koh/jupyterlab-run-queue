@@ -376,18 +376,47 @@ async def test_output_hook_writes_every_kind_of_output(make_shared_cell) -> None
     assert emitted == []
 
 
-class _PrintingClient:
-    """A kernel client that prints `chunks` and replies."""
+class _ChannelsClient:
+    """A kernel client that receives `iopub` and `shell`, then nothing more.
+
+    A number among the messages is a pause in seconds.
+    """
 
     allow_stdin = False
 
-    def __init__(self, chunks: list[str]):
-        self.chunks = chunks
+    def __init__(self, iopub: list, shell: list):
+        self._messages = {"iopub": list(iopub), "shell": list(shell)}
 
-    async def execute_interactive(self, code, output_hook, stdin_hook, **options):
-        for chunk in self.chunks:
-            output_hook(_stream_message(chunk))
-        return {"content": {"status": "ok", "execution_count": 7}}
+    def execute(self, code, **options):
+        return "execution"
+
+    async def _next(self, channel):
+        while self._messages[channel]:
+            message = self._messages[channel].pop(0)
+            if isinstance(message, dict):
+                return {"parent_header": {"msg_id": "execution"}, **message}
+            await asyncio.sleep(message)
+        await asyncio.Event().wait()
+
+    async def get_iopub_msg(self):
+        return await self._next("iopub")
+
+    async def get_shell_msg(self):
+        return await self._next("shell")
+
+
+_IDLE = {"header": {"msg_type": "status"}, "content": {"execution_state": "idle"}}
+
+
+def _reply(count=1, status="ok"):
+    return {"content": {"status": status, "execution_count": count}}
+
+
+class _PrintingClient(_ChannelsClient):
+    """A kernel client that prints `chunks` and replies."""
+
+    def __init__(self, chunks: list[str]):
+        super().__init__([*(_stream_message(chunk) for chunk in chunks), _IDLE], [_reply(7)])
 
 
 class _OneCellResolver:
@@ -440,7 +469,11 @@ async def test_loro_stream_chunks_travel_as_few_updates() -> None:
     before = cell.updates
 
     await _execute_snippet(
-        _PrintingClient(chunks), resolver, "code", {"cell_id": "cell-1", "document_id": "doc-1"}, None
+        _PrintingClient(chunks),
+        resolver,
+        "code",
+        {"cell_id": "cell-1", "document_id": "doc-1"},
+        None,
     )
 
     assert cell.outputs()[0]["text"] == "".join(chunks)
@@ -481,24 +514,15 @@ async def test_loro_writes_to_a_deleted_cell_are_dropped() -> None:
     assert cell.browser.cell_ids() == []
 
 
-class _FakeClient:
+class _FakeClient(_ChannelsClient):
     """A client running one cell: busy for ``busy`` seconds, then idle.
 
     Its execute reply follows idle unless ``reply`` is false, in which case it
-    is lost and ``execute_interactive`` waits for it forever, like
-    jupyter_client does.
+    is lost.
     """
 
     def __init__(self, busy: float = 0, reply: bool = True):
-        self.busy = busy
-        self.reply = reply
-
-    async def execute_interactive(self, code, output_hook, stdin_hook, **options):
-        await asyncio.sleep(self.busy)
-        output_hook({"header": {"msg_type": "status"}, "content": {"execution_state": "idle"}})
-        if not self.reply:
-            await asyncio.Event().wait()
-        return {"content": {"status": "ok", "execution_count": 1}}
+        super().__init__([busy, _IDLE], [busy, _reply()] if reply else [])
 
 
 async def test_execute_reply_timeout_starts_when_the_kernel_goes_idle():
@@ -511,7 +535,9 @@ async def test_execute_reply_timeout_starts_when_the_kernel_goes_idle():
 
     assert reply["content"]["status"] == "ok"
     # The idle status still reaches the caller's hook.
-    assert seen == [{"header": {"msg_type": "status"}, "content": {"execution_state": "idle"}}]
+    assert [(msg["header"], msg["content"]) for msg in seen] == [
+        ({"msg_type": "status"}, {"execution_state": "idle"})
+    ]
 
 
 async def test_execute_reply_timeout_gives_up_on_a_lost_reply():
@@ -540,3 +566,23 @@ async def test_execute_reply_timeout_zero_waits_forever():
     execution.cancel()
     with pytest.raises(asyncio.CancelledError):
         await execution
+
+
+async def test_an_output_is_replaced_in_place(make_shared_cell) -> None:
+    """What `update_display` needs of a cell, whatever the backend."""
+    shared_cell = make_shared_cell()
+    handle = shared_cell.handle
+    old, new = (
+        {"output_type": "display_data", "metadata": {}, "data": {"text/plain": text}}
+        for text in "ab"
+    )
+    stream = {"output_type": "stream", "name": "stdout", "text": "1\n"}
+    handle.append_output(stream)
+    handle.append_output(old)
+
+    assert (handle.output_count(), handle.get_output(1), handle.get_output(2)) == (2, old, None)
+    handle.replace_output(1, new)
+    handle.replace_output(2, new)
+
+    assert shared_cell.outputs() == [stream, new]
+    assert handle.gone() is False

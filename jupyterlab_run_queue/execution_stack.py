@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import typing as t
 import uuid
-from collections import Counter
 from dataclasses import asdict
 
 import jupyter_server
@@ -18,20 +18,24 @@ import jupyter_server.services.kernels.kernelmanager
 from jupyter_core.utils import ensure_async
 
 from jupyterlab_run_queue.actions import (
-    ExecuteReplyTimeoutError,
     _execute_snippet,
+    _get_cell_in_time,
     _stdin_hook,
 )
+from jupyterlab_run_queue.displays import DisplayRegistry, ExecutionDisplays
 from jupyterlab_run_queue.log import get_logger
 from jupyterlab_run_queue.resolver import BACKEND_YJS, YJS_ROOM_PREFIX
+from jupyterlab_run_queue.result_store import ResultStore
 from jupyterlab_run_queue.run_queue import (
     CANCELLED,
     FAILED,
+    INTERRUPTED,
     LOST,
     QUEUED,
     SUCCEEDED,
     Cell,
     KernelQueue,
+    Limits,
     QueueError,
     Request,
 )
@@ -39,17 +43,26 @@ from jupyterlab_run_queue.run_queue import (
 if t.TYPE_CHECKING:
     from jupyterlab_run_queue.resolver import DocumentResolver
 
-#: Seconds between two looks at whether a kernel was restarted under a request.
+#: Seconds between two looks at whether the kernels are those of the queues.
 WATCH_INTERVAL = 0.5
+
+#: Seconds between two cleanings of the results.
+CLEAN_INTERVAL = 600
 
 #: Seconds a kernel whose process died is waited for: it may be restarted.
 DEAD_KERNEL_TIMEOUT = 30
 
 RESTARTED = "The kernel was restarted or shut down."
+DIED = "The kernel died."
+MOVED = "The notebook was connected to another kernel."
 
 
 class _KernelReplacedError(Exception):
     """The kernel is not the one the request was accepted for."""
+
+
+class _DocumentMovedError(Exception):
+    """The document runs on another kernel than the one the request was accepted for."""
 
 
 class ExecutionStack:
@@ -67,8 +80,23 @@ class ExecutionStack:
         execute_reply_timeout: float | None = None,
         document_timeout: float | None = 2,
         epoch_lifetime: float = 600,
-        max_result_bytes: int = 1_000_000_000,
+        limits: Limits | None = None,
+        store: ResultStore | None = None,
+        moved: t.Callable[[str, str], t.Awaitable[bool]] | None = None,
     ):
+        """
+        Args:
+            manager: the kernel manager of the server.
+            resolver: finds the cells in the shared documents.
+            execute_reply_timeout: seconds the reply and the end of the outputs
+                of a cell may come apart.
+            document_timeout: seconds to wait for the document of a cell.
+            epoch_lifetime: seconds an operation can be sent again.
+            limits: what a queue takes.
+            store: where the results go, in memory by default.
+            moved: whether a document was connected to another kernel than the
+                one given.
+        """
         self.__manager = manager
         # Finds the executing cell in the collaboration backend's documents.
         self.__resolver = resolver
@@ -76,7 +104,14 @@ class ExecutionStack:
         self.__execute_reply_timeout = execute_reply_timeout
         self.__document_timeout = document_timeout
         self.__epoch_lifetime = epoch_lifetime
-        self.__max_result_bytes = max_result_bytes
+        self.__limits = limits
+        self.__moved = moved
+        self.store = store if store is not None else ResultStore(None)
+        self.store.on_forget = self._forget
+        self.__displays: dict[str, DisplayRegistry] = {}
+        # Document and cell -> its last execution, whatever the kernel.
+        self.__latest: dict[tuple[str, str], str] = {}
+        self.__watcher: asyncio.Task | None = None
         # Cache kernel clients
         self.__kernel_clients: dict[str, t.Any] = {}
         # The queue of the current generation of each kernel, and that generation.
@@ -84,7 +119,6 @@ class ExecutionStack:
         self.__workers: dict[str, asyncio.Task] = {}
         # Every request, oldest first, those of past generations included.
         self.__requests: dict[str, Request] = {}
-        self.__result_bytes: Counter[str] = Counter()
 
     # -- kernels and their generations
 
@@ -129,9 +163,54 @@ class ExecutionStack:
             process[1] is None and getattr(self.__manager, "use_pending_kernels", False) is True
         ):
             raise QueueError(409, "kernel_not_ready", "The kernel is starting or stopping.")
-        queue = KernelQueue(kernel_id, epoch_lifetime=self.__epoch_lifetime, on_end=self._ended)
+        queue = KernelQueue(
+            kernel_id,
+            epoch_lifetime=self.__epoch_lifetime,
+            limits=self.__limits,
+            on_end=self._ended,
+        )
         self.__queues[kernel_id] = (queue, process)
+        self.__displays[kernel_id] = DisplayRegistry(self._other_cell, self.store.patch)
+        if self.__watcher is None or self.__watcher.done():
+            self.__watcher = asyncio.create_task(self._watch())
         return queue
+
+    async def _watch(self) -> None:
+        """End the queues of the kernels that are replaced or gone.
+
+        A kernel that is gone answers nothing: what waits for it would wait
+        forever.
+        """
+        loop = asyncio.get_running_loop()
+        dead: dict[KernelQueue, float] = {}
+        cleaned = loop.time()
+        while True:
+            await asyncio.sleep(WATCH_INTERVAL)
+            for queue, _ in list(self.__queues.values()):
+                try:
+                    if not self._is_current(queue):
+                        self._close(queue, RESTARTED)
+                    elif await ensure_async(self.__manager.get_kernel(queue.kernel_id).is_alive()):
+                        dead.pop(queue, None)
+                    elif loop.time() - dead.setdefault(queue, loop.time()) > DEAD_KERNEL_TIMEOUT:
+                        # Nothing restarted it.
+                        self._close(queue, DIED)
+                except Exception as error:
+                    get_logger().warning(
+                        "Kernel %s cannot be watched: %s", queue.kernel_id, type(error).__name__
+                    )
+            for queue in [queue for queue in dead if queue.closed is not None]:
+                del dead[queue]
+            if loop.time() - cleaned > CLEAN_INTERVAL:
+                cleaned = loop.time()
+                self.store.clean()
+
+    def interrupted(self, kernel_id: str) -> None:
+        """The kernel was interrupted: it is the request it runs that ends so."""
+        entry = self.__queues.get(kernel_id)
+        running = entry[0].running if entry is not None else None
+        if running is not None and running.sent:
+            running.interrupted = True
 
     def _close(self, queue: KernelQueue, detail: str) -> None:
         """End a generation: its requests, its worker and its client."""
@@ -140,6 +219,7 @@ class ExecutionStack:
             # Closed already: the worker and the client are of the next one.
             return
         del self.__queues[kernel_id]
+        self.__displays.pop(kernel_id, None)
         queue.close(detail)
         worker = self.__workers.pop(kernel_id, None)
         client = self.__kernel_clients.pop(kernel_id, None)
@@ -169,25 +249,6 @@ class ExecutionStack:
                 break
             await asyncio.sleep(0.1)
         raise _KernelReplacedError
-
-    async def _while_current(self, queue: KernelQueue, work: t.Awaitable[t.Any]) -> t.Any:
-        """Await `work`, and give it up if the kernel is replaced meanwhile.
-
-        A kernel that is gone answers nothing: without this, what waits for it
-        waits forever.
-        """
-        task = asyncio.ensure_future(work)
-        try:
-            while True:
-                done, _ = await asyncio.wait({task}, timeout=WATCH_INTERVAL)
-                if done:
-                    return task.result()
-                if not self._is_current(queue):
-                    raise _KernelReplacedError
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.wait({task}, timeout=3)
 
     # -- clients
 
@@ -271,9 +332,7 @@ class ExecutionStack:
                 await self._check_kernel(queue)
                 try:
                     # Before the claim: a request is removable until then.
-                    client = await self._while_current(queue, self._get_client(queue.kernel_id))
-                except _KernelReplacedError:
-                    raise
+                    client = await self._get_client(queue.kernel_id)
                 except Exception as error:
                     get_logger().error(
                         "Failed to connect to kernel %s.", queue.kernel_id, exc_info=error
@@ -285,6 +344,14 @@ class ExecutionStack:
                     await self._run(queue, request, client)
         except _KernelReplacedError:
             self._close(queue, RESTARTED)
+        except Exception as error:
+            # Not expected. Nothing is left waiting for a worker that is gone.
+            get_logger().error("The worker of kernel %s failed.", queue.kernel_id, exc_info=error)
+            if queue.running is not None:
+                state = LOST if queue.running.sent else CANCELLED
+                queue.finish(queue.running, state, "The server failed.")
+            queue.fail_queued("The server failed.")
+            self._drop_client(queue.kernel_id)
 
     async def _run(self, queue: KernelQueue, request: Request, client: t.Any) -> None:
         """Run the claimed request to its end."""
@@ -293,12 +360,31 @@ class ExecutionStack:
         progress: dict[str, t.Any] = {"outputs": request.outputs}
 
         async def before_send() -> None:
+            if (
+                self.__moved is not None
+                and request.document_id is not None
+                and await self.__moved(request.document_id, kernel_id)
+            ):
+                raise _DocumentMovedError
             await self._check_kernel(queue)
             request.sent = True
+            if cell is not None:
+                self.__latest[cell] = request.request_id
+
+        cell = (
+            (request.document_id, request.cell.cell_id)
+            if request.document_id is not None and request.cell.cell_id is not None
+            else None
+        )
+
+        def is_latest() -> bool:
+            return cell is None or self.__latest.get(cell) == request.request_id
 
         def stdin_hook(msg: dict) -> None:
             _stdin_hook(kernel_id, request.request_id, queue.pending_input, msg)
             queue.input_requested(request)
+
+        displays = ExecutionDisplays(self.__displays[kernel_id], request)
 
         async def execute() -> dict[str, t.Any]:
             try:
@@ -312,20 +398,23 @@ class ExecutionStack:
                     execute_reply_timeout=self.__execute_reply_timeout,
                     document_timeout=self.__document_timeout,
                     before_send=before_send,
+                    is_latest=is_latest,
+                    displays=displays,
                 )
             finally:
+                displays.finish()
                 request.document_updated = progress.get("document_updated")
+                request.execution_count = progress.get("execution_count")
+                if cell is not None and is_latest():
+                    self.__latest.pop(cell, None)
 
         try:
-            reply = await self._while_current(queue, execute())
+            reply = await execute()
         except _KernelReplacedError:
             raise
-        except ExecuteReplyTimeoutError as error:
-            # Only this request is lost. The ones behind it did nothing wrong;
-            # they run on a client whose route to the kernel is its own.
-            get_logger().warning("Reconnecting to kernel %s after a lost execute reply.", kernel_id)
-            queue.finish(request, LOST, str(error))
-            self._drop_client(kernel_id)
+        except _DocumentMovedError:
+            queue.finish(request, CANCELLED, MOVED)
+            queue.remove_document(t.cast(str, request.document_id), MOVED)
         except Exception as error:
             get_logger().error(
                 "Failed to process execution request %s for kernel %s: %s.",
@@ -333,20 +422,54 @@ class ExecutionStack:
                 kernel_id,
                 type(error).__name__,
             )
-            queue.finish(request, LOST if request.sent else CANCELLED, str(error))
+            # Once sent, what it did is not known: neither is what the ones that
+            # count on it would do. Those of other documents wait for the
+            # kernel to answer a new client.
+            queue.finish(
+                request, LOST if request.sent else CANCELLED, str(error), stop=request.sent
+            )
             self._drop_client(kernel_id)
         else:
-            request.execution_count = reply["execution_count"]
-            queue.finish(request, SUCCEEDED if reply["status"] == "ok" else FAILED)
+            await self._finish(queue, request, reply)
+
+    async def _finish(self, queue: KernelQueue, request: Request, reply: dict[str, t.Any]) -> None:
+        """End a request the kernel is done with."""
+        # Let who interrupted the kernel say so first.
+        await asyncio.sleep(0)
+        if request.terminal:
+            return
+        request.execution_count = reply["execution_count"]
+        request.outputs_incomplete = reply["outputs_incomplete"]
+        detail = reply["reply_lost"]
+        if reply["outputs_incomplete"]:
+            detail = "The kernel did not say that the outputs were over; some may be missing."
+        if reply["status"] is None:
+            # It ended without an error to be seen: the ones behind it did
+            # nothing wrong, and run.
+            queue.finish(request, LOST, detail)
+        elif reply["status"] == "ok":
+            queue.finish(request, SUCCEEDED, detail)
+        else:
+            queue.finish(request, INTERRUPTED if request.interrupted else FAILED, detail)
+        if detail is not None:
+            # A route to the kernel is broken: the next request takes another.
+            get_logger().warning("Reconnecting to kernel %s: %s", queue.kernel_id, detail)
+            self._drop_client(queue.kernel_id)
+
+    def _room_id(self, document_id: str) -> str:
+        if self.__resolver is not None and self.__resolver.backend == BACKEND_YJS:
+            return YJS_ROOM_PREFIX + document_id
+        return document_id
+
+    async def _other_cell(self, document_id: str, cell_id: str) -> t.Any:
+        """A cell the running one updates a display of."""
+        metadata = {"document_id": self._room_id(document_id), "cell_id": cell_id}
+        return await _get_cell_in_time(self.__resolver, metadata, self.__document_timeout)
 
     def _metadata(self, request: Request) -> dict[str, t.Any]:
         document_id = request.document_id
-        if (
-            document_id is not None
-            and self.__resolver is not None
-            and self.__resolver.backend == BACKEND_YJS
-        ):
-            document_id = YJS_ROOM_PREFIX + document_id
+        if document_id is not None:
+            document_id = self._room_id(document_id)
         return {
             "cell_id": request.cell.cell_id,
             "document_id": document_id,
@@ -358,6 +481,8 @@ class ExecutionStack:
 
     async def dispose(self) -> None:
         get_logger().debug("Disposing ExecutionStack…")
+        if self.__watcher is not None:
+            self.__watcher.cancel()
         workers = [worker for worker in self.__workers.values() if not worker.done()]
         for queue, _ in list(self.__queues.values()):
             self._close(queue, "The server is stopping.")
@@ -367,26 +492,40 @@ class ExecutionStack:
         self.__workers.clear()
         for kernel_id in list(self.__kernel_clients):
             self._drop_client(kernel_id)
+        await self.store.close()
         get_logger().debug("ExecutionStack has been disposed.")
 
     # -- results
 
     def _ended(self, request: Request) -> None:
-        """Count a result in, and forget the oldest ones of its kernel if they are too many."""
-        kernel_id = request.kernel_id
-        self.__result_bytes[kernel_id] += len(request.outputs)
-        if self.__result_bytes[kernel_id] <= self.__max_result_bytes:
-            return
-        for old in [r for r in self.__requests.values() if r.kernel_id == kernel_id]:
-            if self.__result_bytes[kernel_id] <= self.__max_result_bytes:
-                break
-            if old.terminal and old is not request:
-                del self.__requests[old.request_id]
-                self.__result_bytes[kernel_id] -= len(old.outputs)
+        """Hand the result over to the store."""
+        outputs, request.outputs = json.dumps(request.outputs), []
+        self.store.keep(request.result(), outputs)
+
+    def _forget(self, request_id: str) -> None:
+        self.__requests.pop(request_id, None)
 
     def request(self, request_id: str) -> Request | None:
         """A request that is queued, running or ended; reading it changes nothing."""
         return self.__requests.get(request_id)
+
+    def is_active(self, request_id: str) -> bool:
+        """Whether a request waits or runs."""
+        request = self.__requests.get(request_id)
+        return request is not None and not request.terminal
+
+    def describe(self, request: Request) -> dict[str, t.Any]:
+        """Everything but the outputs."""
+        return {
+            **request.result(),
+            **(self.store.describe(request.request_id) or {"saved": False, "save_problem": None}),
+        }
+
+    async def outputs(self, request: Request) -> list[t.Any]:
+        """The outputs of a request, so far or for good."""
+        if request.terminal:
+            return await self.store.outputs(request.request_id) or []
+        return request.outputs
 
     def batch(self, document_id: str, batch_id: str) -> list[Request]:
         """The requests of a batch that are still known."""
@@ -395,10 +534,6 @@ class ExecutionStack:
             for r in self.__requests.values()
             if r.batch_id == batch_id and r.document_id == document_id
         ]
-
-    def results(self, document_id: str) -> list[Request]:
-        """The ended requests of a document, whatever became of their kernels."""
-        return [r for r in self.__requests.values() if r.terminal and r.document_id == document_id]
 
     def remove(self, queue: KernelQueue, document_id: str | None, request_id: str) -> Request:
         """Take a request out of the queue; asked again, it answers the same.
@@ -452,15 +587,22 @@ class ExecutionStack:
         self.wake(queue)
         return request.request_id
 
-    async def send_input(self, kernel_id: str, value: str) -> None:
+    async def send_input(
+        self,
+        kernel_id: str,
+        value: str,
+        document_id: str | None = None,
+        request_id: str | None = None,
+        input_id: str = "",
+    ) -> None:
         """Send input ``value`` to the kernel ``kernel_id``, which asked for one.
 
         Raises:
-            QueueError: it did not, or it was answered already.
+            QueueError: it did not ask for this one, or it was answered already.
         """
         client = self.__kernel_clients.get(kernel_id)
         # Taken before anything is awaited: a second answer finds nothing.
-        self.queue(kernel_id).take_input()
+        self.queue(kernel_id).take_input(document_id, request_id, input_id)
 
         # only send stdin reply if there *was not* another request
         # or execution finished while we were reading.
@@ -473,7 +615,7 @@ class ExecutionStack:
         if not (stdin_ready or shell_ready):
             client.input(value)
 
-    def get(self, kernel_id: str, uid: str) -> dict[str, t.Any]:
+    async def get(self, kernel_id: str, uid: str) -> dict[str, t.Any]:
         """Describe the request ``uid``: its result, its pending input or its progress.
 
         Args:
@@ -487,38 +629,46 @@ class ExecutionStack:
         if request is None or request.kernel_id != kernel_id:
             raise ValueError(f"Execution request {uid} for kernel {kernel_id} does not exists.")
 
-        context = {
-            "request_id": uid,
-            "kernel_id": kernel_id,
-            "request_url": f"/api/kernels/{kernel_id}/requests/{uid}",
-            "cell_id": request.cell.cell_id,
-            "document_path": request.document_path,
-            "pending": not request.terminal,
-        }
+        outputs = await self.outputs(request)
         if not request.terminal:
-            entry = self.__queues.get(kernel_id)
-            pending_input = entry[0].pending_input if entry is not None else None
-            if pending_input is not None and pending_input.request_id == uid:
-                return {**asdict(pending_input.content), **context, "request_status": "input"}
-            return {
-                **context,
-                "request_status": "queued" if request.state == QUEUED else "running",
-                "outputs": request.outputs_json(),
-            }
-        context["request_status"] = "complete"
-        if request.state not in (SUCCEEDED, FAILED):
+            return self._progress(request)
+        context = {**self._context(request), "request_status": "complete"}
+        if request.state not in (SUCCEEDED, FAILED, INTERRUPTED):
             return {"error": request.detail or request.state, **context}
         return {
             "status": "ok" if request.state == SUCCEEDED else "error",
             "execution_count": request.execution_count,
-            "outputs": request.outputs_json(),
+            "outputs": json.dumps(outputs),
             **context,
+        }
+
+    @staticmethod
+    def _context(request: Request) -> dict[str, t.Any]:
+        return {
+            "request_id": request.request_id,
+            "kernel_id": request.kernel_id,
+            "request_url": f"/api/kernels/{request.kernel_id}/requests/{request.request_id}",
+            "cell_id": request.cell.cell_id,
+            "document_path": request.document_path,
+            "pending": not request.terminal,
+        }
+
+    def _progress(self, request: Request) -> dict[str, t.Any]:
+        context = self._context(request)
+        entry = self.__queues.get(request.kernel_id)
+        pending_input = entry[0].pending_input if entry is not None else None
+        if pending_input is not None and pending_input.request_id == request.request_id:
+            return {**asdict(pending_input.content), **context, "request_status": "input"}
+        return {
+            **context,
+            "request_status": "queued" if request.state == QUEUED else "running",
+            "outputs": json.dumps(request.outputs),
         }
 
     def pending(self, kernel_id: str) -> list[dict[str, t.Any]]:
         """Describe the active requests."""
         return [
-            {**self.get(kernel_id, r.request_id), "pending": True}
+            self._progress(r)
             for r in self.__requests.values()
             if r.kernel_id == kernel_id and not r.terminal
         ]

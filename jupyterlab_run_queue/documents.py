@@ -28,6 +28,8 @@ class Documents:
     ):
         self._file_id_manager = file_id_manager
         self._session_manager = session_manager
+        # Kernel and document -> the path of its session, while it was checked.
+        self._attached: dict[tuple[str, str], str] = {}
 
     @staticmethod
     def normalize(document_id: str) -> str:
@@ -49,17 +51,43 @@ class Documents:
             return path_room_id(path.strip("/"))
         return manager.index(path.strip("/"))
 
-    async def kernel_paths(self, kernel_id: str) -> set[str]:
-        """The paths of the sessions on a kernel."""
-        sessions = await ensure_async(self._session_manager().list_sessions())
-        return {
-            # The drive an older jupyter-collaboration opened its notebooks from.
-            session["path"].removeprefix("RTC:").strip("/")
-            for session in sessions
-            if (session.get("kernel") or {}).get("id") == kernel_id
-        }
+    async def _sessions(self) -> list[tuple[str, str | None]]:
+        """The path and the kernel of every session."""
+        return [
+            (
+                # The drive an older jupyter-collaboration opened its notebooks from.
+                session["path"].removeprefix("RTC:").strip("/"),
+                (session.get("kernel") or {}).get("id"),
+            )
+            for session in await ensure_async(self._session_manager().list_sessions())
+        ]
+
+    async def has_sessions(self, kernel_id: str) -> bool:
+        return any(kernel == kernel_id for _, kernel in await self._sessions())
 
     async def runs_on(self, document_id: str, kernel_id: str) -> bool:
-        """Whether a session has the notebook on the kernel."""
+        """Whether a session has the notebook on the kernel.
+
+        A notebook renamed while no page was open keeps the session of its
+        former path, until a page opens it.
+        """
         path = self.path_of(document_id)
-        return path is not None and path in await self.kernel_paths(kernel_id)
+        if path is None:
+            return False
+        sessions = await self._sessions()
+        paths = {p for p, kernel in sessions if kernel == kernel_id}
+        if path in paths:
+            self._attached[kernel_id, document_id] = path
+            return True
+        return self._attached.get((kernel_id, document_id)) in paths and not any(
+            p == path for p, _ in sessions
+        )
+
+    async def moved(self, document_id: str, kernel_id: str) -> bool:
+        """Whether the notebook has a session on another kernel, and none on this one.
+
+        One without any session was closed, and moved nowhere.
+        """
+        path = self.path_of(document_id)
+        kernels = {kernel for p, kernel in await self._sessions() if p == path}
+        return bool(kernels) and kernel_id not in kernels

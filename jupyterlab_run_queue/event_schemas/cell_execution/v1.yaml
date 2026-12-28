@@ -34,7 +34,8 @@ properties:
   kernel_error:
     type: string
     description: |
-      Error message from the kernel.
+      Names of the errors the cell raised, one per line. Their messages are
+      in the outputs of the cell only.
   timestamp:
     type: string
     description: |

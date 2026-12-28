@@ -114,8 +114,9 @@ class ExecuteHandler(QueueAPIHandler):
         if path and (document_id is None or self._documents.path_of(document_id) is None):
             document_id = self._documents.id_of(path) or document_id
         if document_id is not None:
-            paths = await self._documents.kernel_paths(kernel_id)
-            if paths and self._documents.path_of(document_id) not in paths:
+            if await self._documents.has_sessions(kernel_id) and not await self._documents.runs_on(
+                document_id, kernel_id
+            ):
                 raise QueueError(404, "not_attached", "The document does not run on this kernel.")
         return document_id
 
@@ -179,7 +180,7 @@ class RequestHandler(QueueAPIHandler):
         """
         await self.require(READ)
         try:
-            r = self._stack.get(kernel_id, request_id)
+            r = await self._stack.get(kernel_id, request_id)
         except ValueError as err:
             raise tornado.web.HTTPError(404, reason=str(err)) from err
         if "error" in r:

@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 import typing as t
+from dataclasses import asdict
 from http import HTTPStatus
 
 import tornado
@@ -22,7 +24,12 @@ from jupyter_core.utils import ensure_async
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.extension.handler import ExtensionHandlerMixin
 
-from jupyterlab_run_queue.run_queue import Cell, KernelQueue, QueueError, Request
+from jupyterlab_run_queue.run_queue import (
+    Cell,
+    KernelQueue,
+    QueueError,
+    Seen,
+)
 
 if t.TYPE_CHECKING:
     from jupyterlab_run_queue.documents import Documents
@@ -46,8 +53,13 @@ def answers_queue_errors(method: t.Callable[..., t.Any]) -> t.Callable[..., t.An
         try:
             await method(self, *args, **kwargs)
         except QueueError as error:
+            body = {"reason": error.reason, "message": str(error), **error.details}
+            if error.retry_after is not None:
+                seconds = math.ceil(error.retry_after)
+                self.set_header("Retry-After", str(seconds))
+                body["retry_after"] = seconds
             self.set_status(error.status)
-            self.finish(json.dumps({"reason": error.reason, "message": str(error)}))
+            self.finish(json.dumps(body))
 
     return wrapper
 
@@ -118,6 +130,46 @@ def operation_id(value: str) -> str:
     return value
 
 
+def seen_of(item: t.Any) -> Seen:
+    """A cell as the client saw it in the queue."""
+    if not isinstance(item, dict) or not isinstance(item.get("cell_id"), str):
+        raise invalid("A cell needs its id.")
+    requests = item.get("requests")
+    if not isinstance(requests, list) or not requests:
+        raise invalid("A cell needs the requests that wait for it.")
+    versions = {}
+    for request in requests:
+        if (
+            not isinstance(request, dict)
+            or not isinstance(request.get("request_id"), str)
+            or type(request.get("version")) is not int
+        ):
+            raise invalid("A request needs its id and its version.")
+        versions[request["request_id"]] = request["version"]
+    return Seen(item["cell_id"], versions)
+
+
+def seen_once(cells: list[Seen]) -> None:
+    if len({seen.cell_id for seen in cells}) != len(cells):
+        raise invalid("A cell is named once.")
+
+
+def code_of(item: dict[str, t.Any]) -> str:
+    code = item.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise invalid("A cell needs code to run.")
+    return code
+
+
+def tags_of(item: dict[str, t.Any]) -> tuple[str, ...] | None:
+    tags = item.get("tags")
+    if tags is None:
+        return None
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise invalid("The tags of a cell are a list of strings.")
+    return tuple(tags)
+
+
 def cells_of(items: list[t.Any]) -> list[Cell]:
     """The cells of a batch. One that is not valid refuses them all."""
     if len(items) > MAX_BATCH:
@@ -126,22 +178,13 @@ def cells_of(items: list[t.Any]) -> list[Cell]:
     for item in items:
         if not isinstance(item, dict):
             raise invalid("A cell must be a JSON object.")
-        code, cell_id = item.get("code"), item.get("cell_id")
-        tags, record_timing = item.get("tags", []), item.get("record_timing", False)
+        cell_id, record_timing = item.get("cell_id"), item.get("record_timing", False)
         if not isinstance(cell_id, str) or not cell_id:
             raise invalid("A cell needs its id.")
-        if not isinstance(code, str) or not code.strip():
-            raise invalid("A cell needs code to run.")
-        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
-            raise invalid("The tags of a cell are a list of strings.")
         if not isinstance(record_timing, bool):
             raise invalid("'record_timing' is a boolean.")
-        cells.append(Cell(code, cell_id, tuple(tags), record_timing))
+        cells.append(Cell(code_of(item), cell_id, tags_of(item) or (), record_timing))
     return cells
-
-
-def detailed(request: Request) -> dict[str, t.Any]:
-    return {**request.result(), "outputs": json.loads(request.outputs_json())}
 
 
 class QueueHandler(QueueAPIHandler):
@@ -209,6 +252,64 @@ class QueuedHandler(QueueAPIHandler):
         self.answer(self._stack.remove(queue, document_id, request_id).summary())
 
 
+class EditQueuedHandler(QueueAPIHandler):
+    """``/kernels/<kernel_id>/queued``"""
+
+    @tornado.web.authenticated
+    @answers_queue_errors
+    async def patch(self, kernel_id: str) -> None:
+        """Change the code of cells that wait, all of them or none.
+
+        The client names every waiting request of a cell, with its version. If
+        the queue is not as it says, nothing changes: 409.
+        """
+        document_id, generation, operation, items = self.body(
+            document_id=str, generation=str, operation_id=str, cells=list
+        )
+        operation = operation_id(operation)
+        edits = [(seen_of(item), code_of(item), tags_of(item)) for item in items]
+        seen_once([seen for seen, _, _ in edits])
+        queue, document_id = await self.queue_of(kernel_id, document_id, CHANGE)
+        self.answer(queue.edit(document_id, operation, generation, edits))
+
+
+class RemoveQueuedHandler(QueueAPIHandler):
+    """``/kernels/<kernel_id>/queued/remove``"""
+
+    @tornado.web.authenticated
+    @answers_queue_errors
+    async def post(self, kernel_id: str) -> None:
+        """Take every waiting request of the cells out, as `EditQueuedHandler` changes them."""
+        document_id, generation, operation, items = self.body(
+            document_id=str, generation=str, operation_id=str, cells=list
+        )
+        operation, cells = operation_id(operation), [seen_of(item) for item in items]
+        seen_once(cells)
+        queue, document_id = await self.queue_of(kernel_id, document_id, CHANGE)
+        self.answer(queue.remove_cells(document_id, operation, generation, cells))
+
+
+class RequestInputHandler(QueueAPIHandler):
+    """``/kernels/<kernel_id>/requests/<request_id>/input``"""
+
+    @tornado.web.authenticated
+    @answers_queue_errors
+    async def post(self, kernel_id: str, request_id: str) -> None:
+        """Answer the input a request waits for. The second answer is refused: 409.
+
+        The value is neither kept nor written anywhere.
+        """
+        document_id, generation, input_id = self.body(document_id=str, generation=str, input_id=str)
+        value = self.get_json_body().get("value")
+        if not isinstance(value, str):
+            # An empty string is an answer.
+            raise invalid("'value' is missing or not valid.")
+        queue, document_id = await self.queue_of(kernel_id, document_id, CHANGE)
+        queue.check_generation(generation)
+        await self._stack.send_input(kernel_id, value, document_id, request_id, input_id)
+        self.answer({"request_id": request_id, "input_id": input_id})
+
+
 class StopAfterCurrentHandler(QueueAPIHandler):
     """``/kernels/<kernel_id>/stop-after-current``"""
 
@@ -241,7 +342,13 @@ class KernelResultHandler(QueueAPIHandler):
             or request.document_id != document_id
         ):
             raise QueueError(404, "unknown_request", "There is no such request.")
-        self.answer(detailed(request))
+        waiting = queue.pending_input
+        asked = waiting.content if waiting.request_id == request_id else None
+        # Described before anything is awaited: never older than its outputs.
+        answer = self._stack.describe(request)
+        if asked is not None:
+            answer["input"] = asdict(asked.input_request)
+        self.answer({**answer, "outputs": await self._stack.outputs(request)})
 
 
 class DocumentResultsHandler(QueueAPIHandler):
@@ -255,14 +362,23 @@ class DocumentResultsHandler(QueueAPIHandler):
         document_id = self._documents.normalize(document_id)
         if self._documents.path_of(document_id) is None:
             raise QueueError(404, "unknown_document", "There is no such document.")
-        results = self._stack.results(document_id)
+        store = self._stack.store
+        expired = store.expired(document_id)
         if request_id is None:
-            self.answer({"document_id": document_id, "results": [r.result() for r in results]})
+            results = store.of_document(document_id)
+            self.answer({"document_id": document_id, "results": results, "expired": expired})
             return
-        request = next((r for r in results if r.request_id == request_id), None)
-        if request is None:
+        result = store.describe(request_id)
+        if result is None or result["document_id"] != document_id:
+            tombstone = next((e for e in expired if e["request_id"] == request_id), None)
+            if tombstone is not None:
+                message = "The result was not kept."
+                raise QueueError(410, "result_expired", message, cause=tombstone["reason"])
             raise QueueError(404, "unknown_request", "There is no such result.")
-        self.answer(detailed(request))
+        outputs = await store.outputs(request_id)
+        if outputs is None:
+            raise QueueError(410, "result_expired", "The result was removed.", cause="missing")
+        self.answer({**result, "outputs": outputs})
 
 
 def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:
@@ -274,7 +390,10 @@ def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:
         (rf"{kernels}/queue", QueueHandler, options),
         (rf"{kernels}/batches", BatchesHandler, options),
         (rf"{kernels}/(?:batches|operations)/(?P<operation_id>[\w.-]+)", OperationHandler, options),
+        (rf"{kernels}/queued", EditQueuedHandler, options),
+        (rf"{kernels}/queued/remove", RemoveQueuedHandler, options),
         (rf"{kernels}/queued/{request_id}", QueuedHandler, options),
+        (rf"{kernels}/requests/{request_id}/input", RequestInputHandler, options),
         (rf"{kernels}/stop-after-current", StopAfterCurrentHandler, options),
         (rf"{kernels}/results/{request_id}", KernelResultHandler, options),
         (documents, DocumentResultsHandler, options),
