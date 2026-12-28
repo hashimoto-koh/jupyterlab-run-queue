@@ -15,9 +15,9 @@ from functools import partial
 import nbformat
 from jupyter_core.utils import ensure_async
 
-from jupyter_server_nbmodel.event_logger import event_logger
-from jupyter_server_nbmodel.log import get_logger
-from jupyter_server_nbmodel.models import (
+from jupyterlab_run_queue.event_logger import event_logger
+from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.models import (
     InputDescription,
     InputRequest,
     PendingInput,
@@ -26,7 +26,7 @@ from jupyter_server_nbmodel.models import (
 if t.TYPE_CHECKING:
     from nbformat import NotebookNode
 
-    from jupyter_server_nbmodel.resolver import CellHandle, DocumentResolver
+    from jupyterlab_run_queue.resolver import CellHandle, DocumentResolver
 
 
 async def _get_cell(
@@ -463,7 +463,7 @@ async def _execute_in_cell(
             kernel_id = metadata.get("kernel_id")
             if request_id and kernel_id:
                 cell.set_metadata(
-                    "jupyter_server_nbmodel",
+                    "jupyterlab_run_queue",
                     {
                         "requestId": request_id,
                         "kernelId": kernel_id,
@@ -477,7 +477,7 @@ async def _execute_in_cell(
                 cell.set_metadata("execution", time_info)
         # Emit cell execution start event
         event_logger.emit(
-            schema_id="https://events.jupyter.org/jupyter_server_nbmodel/cell_execution/v1",
+            schema_id="https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1",
             data={
                 "event_type": "execution_start",
                 "cell_id": metadata["cell_id"],
@@ -494,7 +494,7 @@ async def _execute_in_cell(
     # FIXME we don't check if the session is consistent (aka the kernel is linked to the document)
     #   - should we?
     output_hook = partial(_output_hook, outputs, cell, _StreamState())
-    if not getattr(client, "_server_nbmodel_remote", False):
+    if not getattr(client, "_run_queue_remote", False):
         try:
             reply = await _execute_interactive(
                 client,
@@ -508,7 +508,7 @@ async def _execute_in_cell(
             if cell is not None:
                 with cell.transaction():
                     cell.set_execution_state("idle")
-                    cell.delete_metadata("jupyter_server_nbmodel")
+                    cell.delete_metadata("jupyterlab_run_queue")
             raise
     else:
         # Remote WebSocket clients are synchronous. Run their blocking receive
@@ -528,7 +528,7 @@ async def _execute_in_cell(
         with cell.transaction():
             cell.set_execution_count(reply_content.get("execution_count"))
             cell.set_execution_state("idle")
-            cell.delete_metadata("jupyter_server_nbmodel")
+            cell.delete_metadata("jupyterlab_run_queue")
             if metadata and metadata.get("record_timing", False):
                 if reply_content["status"] == "ok":
                     time_info["shell.execute_reply"] = execution_end_time
@@ -537,7 +537,7 @@ async def _execute_in_cell(
                 cell.set_metadata("execution", time_info)
         # Emit cell execution end event
         event_logger.emit(
-            schema_id="https://events.jupyter.org/jupyter_server_nbmodel/cell_execution/v1",
+            schema_id="https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1",
             data={
                 "event_type": "execution_end",
                 "cell_id": metadata["cell_id"],

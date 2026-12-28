@@ -176,7 +176,7 @@ export function reconcileOutputSnapshot(
     return;
   }
 
-  console.debug('[jupyter-server-nbmodel] Applying pending output snapshot', {
+  console.debug('[jupyterlab-run-queue] Applying pending output snapshot', {
     cellId: sharedCodeCell.getId(),
     outputCount: serverOutputs.length
   });

@@ -14,7 +14,7 @@ import json
 
 import pytest
 
-from jupyter_server_nbmodel import handlers as h
+from jupyterlab_run_queue import handlers as h
 
 
 @pytest.fixture()
@@ -32,7 +32,7 @@ def _settings_file(settings_dir):
 
 
 async def test_get_answers_the_schema_default_when_unset(settings_dir, jp_fetch):
-    response = await jp_fetch("api", "nbmodel", "settings", "output-recovery")
+    response = await jp_fetch("api", "run-queue", "settings", "output-recovery")
     assert json.loads(response.body) == {"outputRecovery": False}
 
 
@@ -42,7 +42,7 @@ async def test_get_reads_the_lab_settings_file(settings_dir, jp_fetch):
     path.write_text(
         "{\n  // switched on by hand in the lab editor\n  \"outputRecovery\": true\n}"
     )
-    response = await jp_fetch("api", "nbmodel", "settings", "output-recovery")
+    response = await jp_fetch("api", "run-queue", "settings", "output-recovery")
     assert json.loads(response.body) == {"outputRecovery": True}
 
 
@@ -52,7 +52,7 @@ async def test_a_non_boolean_in_the_file_answers_the_default(settings_dir, jp_fe
     path = _settings_file(settings_dir)
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"outputRecovery": "false"}))
-    response = await jp_fetch("api", "nbmodel", "settings", "output-recovery")
+    response = await jp_fetch("api", "run-queue", "settings", "output-recovery")
     assert json.loads(response.body) == {"outputRecovery": False}
 
 
@@ -60,14 +60,14 @@ async def test_a_non_object_settings_file_answers_the_default(settings_dir, jp_f
     path = _settings_file(settings_dir)
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(["not", "an", "object"]))
-    response = await jp_fetch("api", "nbmodel", "settings", "output-recovery")
+    response = await jp_fetch("api", "run-queue", "settings", "output-recovery")
     assert json.loads(response.body) == {"outputRecovery": False}
 
 
 async def test_put_persists_where_the_lab_reads(settings_dir, jp_fetch):
     response = await jp_fetch(
         "api",
-        "nbmodel",
+        "run-queue",
         "settings",
         "output-recovery",
         method="PUT",
@@ -77,7 +77,7 @@ async def test_put_persists_where_the_lab_reads(settings_dir, jp_fetch):
     stored = json.loads(_settings_file(settings_dir).read_text())
     assert stored["outputRecovery"] is True
 
-    response = await jp_fetch("api", "nbmodel", "settings", "output-recovery")
+    response = await jp_fetch("api", "run-queue", "settings", "output-recovery")
     assert json.loads(response.body) == {"outputRecovery": True}
 
 
@@ -87,7 +87,7 @@ async def test_put_keeps_the_other_settings(settings_dir, jp_fetch):
     path.write_text(json.dumps({"somethingElse": 3}))
     await jp_fetch(
         "api",
-        "nbmodel",
+        "run-queue",
         "settings",
         "output-recovery",
         method="PUT",
@@ -102,7 +102,7 @@ async def test_put_refuses_a_non_boolean(settings_dir, jp_fetch):
     with pytest.raises(HTTPClientError) as error:
         await jp_fetch(
             "api",
-            "nbmodel",
+            "run-queue",
             "settings",
             "output-recovery",
             method="PUT",

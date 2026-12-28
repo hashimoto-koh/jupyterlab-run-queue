@@ -7,7 +7,7 @@
 A `LoroRoomService` hosts one `loro_sync` room per open notebook: browsers and
 agents join it over a WebSocket, and cells executed on the server write their
 outputs into it in process. Rooms are loaded from and saved to the notebook
-file (see `jupyter_server_nbmodel.loro_store`).
+file (see `jupyterlab_run_queue.loro_store`).
 """
 
 from __future__ import annotations
@@ -36,17 +36,17 @@ from nbmodel import (
     NotebookModel,
 )
 
-from jupyter_server_nbmodel.log import get_logger
-from jupyter_server_nbmodel.loro_store import (
+from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.loro_store import (
     FILE_ORIGIN,
     ContentsRoomStore,
     merge_notebook,
     normalize_notebook,
 )
-from jupyter_server_nbmodel.resolver import BACKEND_LORO, CellHandle
+from jupyterlab_run_queue.resolver import BACKEND_LORO, CellHandle
 
 #: Origin of the commits the server makes for an execution.
-SERVER_ORIGIN = "jupyter-server-nbmodel"
+SERVER_ORIGIN = "jupyterlab-run-queue"
 
 #: Key of the room's `state` map holding the room id.
 STATE_DOCUMENT_ID = "document_id"

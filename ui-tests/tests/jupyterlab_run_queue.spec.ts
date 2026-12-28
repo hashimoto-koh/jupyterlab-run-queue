@@ -13,7 +13,7 @@ test('should emit an activation console message', async ({ page }) => {
     .poll(
       () =>
         logs.filter(
-          s => s === 'JupyterLab extension jupyter-server-nbmodel is activated!'
+          s => s === 'JupyterLab extension jupyterlab-run-queue is activated!'
         ).length,
       { timeout: 30_000 }
     )
@@ -21,7 +21,7 @@ test('should emit an activation console message', async ({ page }) => {
 
   expect(
     logs.filter(
-      s => s === 'JupyterLab extension jupyter-server-nbmodel is activated!'
+      s => s === 'JupyterLab extension jupyterlab-run-queue is activated!'
     )
   ).toHaveLength(1);
 });

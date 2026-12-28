@@ -15,8 +15,8 @@ import tornado
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.extension.handler import ExtensionHandlerMixin
 
-from jupyter_server_nbmodel.execution_stack import ExecutionStack
-from jupyter_server_nbmodel.log import get_logger
+from jupyterlab_run_queue.execution_stack import ExecutionStack
+from jupyterlab_run_queue.log import get_logger
 
 
 class ExecuteHandler(ExtensionHandlerMixin, APIHandler):
@@ -236,7 +236,7 @@ class RequestHandler(ExtensionHandlerMixin, APIHandler):
 # ---------------------------------------------------------------------------
 
 #: The plugin whose settings hold the switch.
-SETTINGS_PLUGIN_PACKAGE = "@datalayer/jupyter-server-nbmodel"
+SETTINGS_PLUGIN_PACKAGE = "jupyterlab-run-queue"
 SETTINGS_PLUGIN_SCHEMA = "notebook-cell-executor"
 
 #: The key inside those settings, and its schema default.

@@ -1,10 +1,10 @@
-# Making a new release of jupyter_server_nbmodel
+# Making a new release of jupyterlab_run_queue
 
 ## Automated release (tags)
 
-A pushed tag `vX.Y.Z` publishes `jupyter_server_nbmodel` to PyPI and `@datalayer/jupyter-server-nbmodel` to npm, and creates the GitHub release, through [`.github/workflows/release.yaml`](.github/workflows/release.yaml). No token is stored: both registries trust that workflow (trusted publishing, OIDC).
+A pushed tag `vX.Y.Z` publishes `jupyterlab_run_queue` to PyPI and `jupyterlab-run-queue` to npm, and creates the GitHub release, through [`.github/workflows/release.yaml`](.github/workflows/release.yaml). No token is stored: both registries trust that workflow (trusted publishing, OIDC).
 
-1. Bump the version to `X.Y.Z` in `package.json`, the single source: `hatch-nodejs-version` gives it to the Python package and writes `jupyter_server_nbmodel/_version.py` at build time. That file is generated and not committed.
+1. Bump the version to `X.Y.Z` in `package.json`, the single source: `hatch-nodejs-version` gives it to the Python package and writes `jupyterlab_run_queue/_version.py` at build time. That file is generated and not committed.
 2. Add the release's entry to `CHANGELOG.md`, open a pull request with both, and merge it.
 3. Tag the merge commit on `main` and push the tag. The tag must carry the `v`: `release.yaml` triggers on `v*` only, and a bare tag publishes nothing.
 
@@ -13,7 +13,7 @@ A pushed tag `vX.Y.Z` publishes `jupyter_server_nbmodel` to PyPI and `@datalayer
    git tag vX.Y.Z && git push origin vX.Y.Z
    ```
 
-4. Check the published packages: `npm view @datalayer/jupyter-server-nbmodel@X.Y.Z version` and `pip index versions jupyter-server-nbmodel`.
+4. Check the published packages: `npm view jupyterlab-run-queue@X.Y.Z version` and `pip index versions jupyterlab-run-queue`.
 
 What the workflow does:
 
@@ -27,8 +27,8 @@ The pypi and npm jobs run independently: if one fails, the other still publishes
 
 One-time setup, done once per registry:
 
-- **PyPI**: on `https://pypi.org/manage/project/jupyter-server-nbmodel/settings/publishing/`, a GitHub trusted publisher with owner `datalayer`, repository `jupyter-server-nbmodel`, workflow `release.yaml` and environment `pypi`.
-- **npm**: in the settings of `@datalayer/jupyter-server-nbmodel` on npmjs.com, under _Trusted Publisher_, GitHub Actions with organization `datalayer`, repository `jupyter-server-nbmodel`, workflow `release.yaml` and environment `npm`.
+- **PyPI**: on `https://pypi.org/manage/project/jupyterlab-run-queue/settings/publishing/`, a GitHub trusted publisher with owner `datalayer`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `pypi`.
+- **npm**: in the settings of `jupyterlab-run-queue` on npmjs.com, under _Trusted Publisher_, GitHub Actions with organization `datalayer`, repository `jupyterlab-run-queue`, workflow `release.yaml` and environment `npm`.
 
 Renaming the workflow file or an environment breaks the release: the registries refuse the OIDC token until they are pointed at the new name.
 

@@ -6,7 +6,7 @@
 
 import type { CodeCell } from '@jupyterlab/cells';
 
-export const EXECUTION_METADATA_KEY = 'jupyter_server_nbmodel';
+export const EXECUTION_METADATA_KEY = 'jupyterlab_run_queue';
 
 const clientOwnedExecutions = new WeakSet<CodeCell>();
 

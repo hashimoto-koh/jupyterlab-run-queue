@@ -1,10 +1,10 @@
-# a mybinder.org-ready environment for demoing jupyter_server_nbmodel
+# a mybinder.org-ready environment for demoing jupyterlab_run_queue
 # this environment may also be used locally on Linux/MacOS/Windows, e.g.
 #
 #   conda env update --file binder/environment.yml
-#   conda activate jupyter-server-nbmodel-demo
+#   conda activate jupyterlab-run-queue-demo
 #
-name: jupyter-server-nbmodel-demo
+name: jupyterlab-run-queue-demo
 
 channels:
   - conda-forge

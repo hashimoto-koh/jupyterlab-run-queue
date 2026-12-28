@@ -1,5 +1,5 @@
 {
-    "name": "@datalayer/jupyter-server-nbmodel",
+    "name": "jupyterlab-run-queue",
     "version": "0.3.0",
     "description": "A Jupyter Server extension to execute code cell on the server.",
     "keywords": [
@@ -35,7 +35,7 @@
         "clean": "jlpm clean:lib",
         "clean:lib": "rimraf lib tsconfig.tsbuildinfo",
         "clean:lintcache": "rimraf .eslintcache .stylelintcache",
-        "clean:labextension": "rimraf jupyter_server_nbmodel/labextension jupyter_server_nbmodel/_version.py",
+        "clean:labextension": "rimraf jupyterlab_run_queue/labextension jupyterlab_run_queue/_version.py",
         "clean:all": "jlpm clean:lib && jlpm clean:labextension && jlpm clean:lintcache",
         "eslint": "jlpm eslint:check --fix",
         "eslint:check": "eslint . --cache",
@@ -122,7 +122,7 @@
                     "pip"
                 ],
                 "base": {
-                    "name": "jupyter_server_nbmodel"
+                    "name": "jupyterlab_run_queue"
                 }
             }
         },
@@ -132,7 +132,7 @@
             "@jupyter/docprovider-extension:notebook-cell-executor"
         ],
         "extension": true,
-        "outputDir": "jupyter_server_nbmodel/labextension",
+        "outputDir": "jupyterlab_run_queue/labextension",
         "webpackConfig": "./webpack.config.js",
         "schemaDir": "schema"
     },

@@ -53,7 +53,7 @@ function createCell(outputs: any[]): {
   };
 }
 
-describe('jupyter-server-nbmodel', () => {
+describe('jupyterlab-run-queue', () => {
   it('restores status through the standard kernel connection', () => {
     const updateStatus = jest.fn();
     const panel = {

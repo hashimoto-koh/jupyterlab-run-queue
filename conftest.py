@@ -23,13 +23,13 @@ def jp_server_config(jp_root_dir, jp_server_config, collaboration_backend, tmp_p
                 # The Loro backend needs no jupyter-collaboration.
                 'jupyter_server_ydoc': collaboration_backend == "yjs",
                 'jupyter_server_fileid': True,
-                'jupyter_server_nbmodel': True,
+                'jupyterlab_run_queue': True,
             },
             'token': '',
             'password': '',
             'disable_check_xsrf': True
         },
-        "Extension": {
+        "RunQueueApp": {
             "collaboration_backend": collaboration_backend,
             "loro_snapshot_dir": str(tmp_path / "loro-snapshots"),
         },

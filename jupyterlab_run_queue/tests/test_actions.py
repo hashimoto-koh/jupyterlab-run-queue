@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from jupyter_server_nbmodel.actions import (
+from jupyterlab_run_queue.actions import (
     ExecuteReplyTimeoutError,
     _apply_terminal_controls,
     _execute_interactive,
@@ -30,7 +30,7 @@ class _YjsCell:
     def __init__(self) -> None:
         from pycrdt import Array, Doc, Map
 
-        from jupyter_server_nbmodel.resolver import YCellHandle
+        from jupyterlab_run_queue.resolver import YCellHandle
 
         self.doc = Doc()
         self.ycell = self.doc.get("cell", type=Map)
@@ -66,7 +66,7 @@ class _YjsCell:
         """The same cell in another replica of the document."""
         from pycrdt import Map
 
-        from jupyter_server_nbmodel.resolver import YCellHandle
+        from jupyterlab_run_queue.resolver import YCellHandle
 
         other = _YjsCell.__new__(_YjsCell)
         from pycrdt import Doc
@@ -89,7 +89,7 @@ class _LoroCell:
         from loro_sync.rooms import MemoryStore
         from nbmodel import NotebookModel
 
-        from jupyter_server_nbmodel.loro_service import LoroCellHandle, NotebookRoomServer
+        from jupyterlab_run_queue.loro_service import LoroCellHandle, NotebookRoomServer
 
         if room is None:
             self.server = NotebookRoomServer(MemoryStore())
@@ -425,7 +425,7 @@ async def test_execute_snippet_writes_the_cell_through_its_handle(make_shared_ce
     assert cell["outputs"] == [{"output_type": "stream", "name": "stdout", "text": "a\né😀\nb"}]
     assert cell["execution_count"] == 7
     assert cell["execution_state"] == "idle"
-    assert "jupyter_server_nbmodel" not in cell["metadata"]
+    assert "jupyterlab_run_queue" not in cell["metadata"]
     assert set(cell["metadata"]["execution"]) == {
         "shell.execute_reply.started",
         "iopub.execute_input",
@@ -477,7 +477,7 @@ async def test_loro_writes_to_a_deleted_cell_are_dropped() -> None:
     with cell.handle.transaction():
         cell.handle.set_execution_count(1)
         cell.handle.set_execution_state("idle")
-        cell.handle.delete_metadata("jupyter_server_nbmodel")
+        cell.handle.delete_metadata("jupyterlab_run_queue")
 
     assert cell.browser.cell_ids() == []
 

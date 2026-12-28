@@ -17,12 +17,12 @@ import jupyter_server.services
 import jupyter_server.services.kernels
 import jupyter_server.services.kernels.kernelmanager
 
-from jupyter_server_nbmodel.actions import ExecuteReplyTimeoutError, kernel_worker
-from jupyter_server_nbmodel.log import get_logger
-from jupyter_server_nbmodel.models import PendingInput
+from jupyterlab_run_queue.actions import ExecuteReplyTimeoutError, kernel_worker
+from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.models import PendingInput
 
 if t.TYPE_CHECKING:
-    from jupyter_server_nbmodel.resolver import DocumentResolver
+    from jupyterlab_run_queue.resolver import DocumentResolver
 
 
 NO_RESULT = object()
@@ -151,7 +151,7 @@ class ExecutionStack:
                         kernel_id=kernel_id,
                     )
                     client = manager.client
-                    client._server_nbmodel_remote = True
+                    client._run_queue_remote = True
                     client.start_channels()
                     return client
 

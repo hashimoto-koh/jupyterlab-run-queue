@@ -12,8 +12,8 @@ import pytest
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import NATIVE_KERNEL_NAME
 
-from jupyter_server_nbmodel.actions import kernel_worker
-from jupyter_server_nbmodel.models import PendingInput
+from jupyterlab_run_queue.actions import kernel_worker
+from jupyterlab_run_queue.models import PendingInput
 
 TEST_TIMEOUT = 15
 
@@ -124,7 +124,7 @@ def read_shared_notebook(jp_serverapp, collaboration_backend):
                 path=path, content_type="notebook", file_format="json", copy=False
             )
             return document.get()
-        service = settings["nbmodel_loro_service"]
+        service = settings["run_queue_loro_service"]
         room = service.server.get_room("notebook", service.find_room_id(path))
         return room.export_canonical()
 
@@ -283,7 +283,7 @@ async def test_pending_execute_returns_stream_outputs(
         }
     ]
     document = await read_shared_notebook()
-    assert document["cells"][0]["metadata"]["jupyter_server_nbmodel"] == {
+    assert document["cells"][0]["metadata"]["jupyterlab_run_queue"] == {
         "requestId": request_id,
         "kernelId": kernel["id"],
         "requestUrl": location,
@@ -302,7 +302,7 @@ async def test_pending_execute_returns_stream_outputs(
         "streamed before completion\ncompleted\n"
     )
     document = await read_shared_notebook()
-    assert "jupyter_server_nbmodel" not in document["cells"][0]["metadata"]
+    assert "jupyterlab_run_queue" not in document["cells"][0]["metadata"]
     # The shared document holds what the request answered.
     assert "".join(output["text"] for output in document["cells"][0]["outputs"]) == (
         "streamed before completion\ncompleted\n"
@@ -453,7 +453,7 @@ async def test_kernel_worker_reports_error(monkeypatch):
         raise RuntimeError("simulated failure")
 
     monkeypatch.setattr(
-        "jupyter_server_nbmodel.actions._execute_snippet",
+        "jupyterlab_run_queue.actions._execute_snippet",
         fake_execute,
     )
 

@@ -11,8 +11,8 @@ import time
 import pytest
 from jupyter_client.kernelspec import NATIVE_KERNEL_NAME
 
-from jupyter_server_nbmodel.execution_stack import ExecutionStack
-from jupyter_server_nbmodel.tests.test_handlers import (
+from jupyterlab_run_queue.execution_stack import ExecutionStack
+from jupyterlab_run_queue.tests.test_handlers import (
     SLEEP,
     TEST_TIMEOUT,
     pending_kernel_is_ready,  # noqa: F401 - fixture
@@ -23,8 +23,8 @@ from jupyter_server_nbmodel.tests.test_handlers import (
 @pytest.fixture
 def jp_server_config(jp_server_config, request):
     """The test server config, with the extension settings a test is parametrized with."""
-    extension = {**jp_server_config.get("Extension", {}), **getattr(request, "param", {})}
-    return {**jp_server_config, "Extension": extension}
+    extension = {**jp_server_config.get("RunQueueApp", {}), **getattr(request, "param", {})}
+    return {**jp_server_config, "RunQueueApp": extension}
 
 
 @pytest.fixture

@@ -20,10 +20,10 @@ from jupyter_server.base.websocket import WebSocketMixin
 from loro_sync.protocol import KIND_NOTEBOOK
 from loro_sync.rooms import tornado_handler
 
-from jupyter_server_nbmodel.log import get_logger
+from jupyterlab_run_queue.log import get_logger
 
 if t.TYPE_CHECKING:
-    from jupyter_server_nbmodel.loro_service import LoroRoomService
+    from jupyterlab_run_queue.loro_service import LoroRoomService
 
 # A snapshot is one frame, and a notebook's outputs can be large.
 MAX_MESSAGE_SIZE = 256 * 1024 * 1024

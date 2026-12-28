@@ -7,7 +7,7 @@ import pathlib
 from jupyter_events import EventLogger
 
 
-_JUPYTER_SERVER_EVENTS_URI = "https://events.jupyter.org/jupyter_server_nbmodel"
+_JUPYTER_SERVER_EVENTS_URI = "https://events.jupyter.org/jupyterlab_run_queue"
 
 _DEFAULT_EVENTS_SCHEMA_PATH = pathlib.Path(__file__).parent / "event_schemas"
 
@@ -21,7 +21,7 @@ class _EventLogger:
         if cls._event_logger is None:
             cls._event_logger = EventLogger()
             schema_ids = [
-                "https://events.jupyter.org/jupyter_server_nbmodel/cell_execution/v1",
+                "https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1",
             ]
             for schema_id in schema_ids:
                 rel_schema_path = schema_id.replace(_JUPYTER_SERVER_EVENTS_URI + "/", "") + ".yaml"

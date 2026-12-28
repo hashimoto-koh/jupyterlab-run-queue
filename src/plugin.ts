@@ -110,7 +110,7 @@ async function watchNotebookExecutions(
     await restoreKernelModelStatus(panel);
   } catch (error) {
     console.warn(
-      '[jupyter-server-nbmodel] Failed to restore the kernel model status.',
+      '[jupyterlab-run-queue] Failed to restore the kernel model status.',
       error
     );
   }
@@ -123,7 +123,7 @@ async function watchNotebookExecutions(
       }
       watchedCells.add(widget);
       widget.model.metadataChanged.connect((_sender, change) => {
-        if (change.key === 'jupyter_server_nbmodel') {
+        if (change.key === 'jupyterlab_run_queue') {
           void resumeCellExecution(widget, panel, app);
         }
       });
@@ -185,7 +185,7 @@ async function watchNotebookExecutions(
     }
   } catch (error) {
     console.warn(
-      '[jupyter-server-nbmodel] Failed to discover active executions.',
+      '[jupyterlab-run-queue] Failed to discover active executions.',
       error
     );
   }
@@ -193,7 +193,7 @@ async function watchNotebookExecutions(
 
 export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> =
   {
-    id: '@datalayer/jupyter-server-nbmodel:notebook-cell-executor',
+    id: 'jupyterlab-run-queue:notebook-cell-executor',
     description:
       'Add notebook cell executor that uses REST API instead of kernel protocol over WebSocket.',
     autoStart: true,
@@ -224,17 +224,17 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
           // worth saying out loud: the outputs then only reach the notebook
           // through the shared document.
           console.warn(
-            `[jupyter-server-nbmodel] Failed to load the settings of ${PLUGIN_ID}; the output recovery stays off.`,
+            `[jupyterlab-run-queue] Failed to load the settings of ${PLUGIN_ID}; the output recovery stays off.`,
             reason
           );
         });
-      console.log('JupyterLab extension jupyter-server-nbmodel is activated!');
+      console.log('JupyterLab extension jupyterlab-run-queue is activated!');
       return executor;
     }
   };
 
 export const notebookExecutionRestorer: JupyterFrontEndPlugin<void> = {
-  id: '@datalayer/jupyter-server-nbmodel:notebook-execution-restorer',
+  id: 'jupyterlab-run-queue:notebook-execution-restorer',
   description: 'Resumes server-side notebook executions after a page refresh.',
   autoStart: true,
   requires: [INotebookTracker],

@@ -23,8 +23,7 @@
  */
 
 /** The plugin the setting belongs to, and its name in that schema. */
-export const PLUGIN_ID =
-  '@datalayer/jupyter-server-nbmodel:notebook-cell-executor';
+export const PLUGIN_ID = 'jupyterlab-run-queue:notebook-cell-executor';
 export const OUTPUT_RECOVERY_SETTING = 'outputRecovery';
 
 let outputRecovery = false;

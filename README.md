@@ -3,9 +3,9 @@
 [![Become a Sponsor](https://img.shields.io/static/v1?label=Become%20a%20Sponsor&message=%E2%9D%A4&logo=GitHub&style=flat&color=1ABC9C)](https://github.com/sponsors/datalayer)
 [![Github Actions Status](https://github.com/datalayer/jupyter-server-nbmodel/workflows/Build/badge.svg)](https://github.com/datalayer/jupyter-server-nbmodel/actions/workflows/build.yaml)
 
-[![PyPI - Version](https://img.shields.io/pypi/v/jupyter-server-nbmodel?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/jupyter-server-nbmodel) [![Total PyPI downloads](https://img.shields.io/pepy/dt/jupyter-server-nbmodel?style=for-the-badge&logo=python&logoColor=white)](https://pepy.tech/project/jupyter-server-nbmodel) [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue?style=for-the-badge&logo=open-source-initiative&logoColor=white)](https://opensource.org/licenses/BSD-3-Clause)
+[![PyPI - Version](https://img.shields.io/pypi/v/jupyterlab-run-queue?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/jupyterlab-run-queue) [![Total PyPI downloads](https://img.shields.io/pepy/dt/jupyterlab-run-queue?style=for-the-badge&logo=python&logoColor=white)](https://pepy.tech/project/jupyterlab-run-queue) [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue?style=for-the-badge&logo=open-source-initiative&logoColor=white)](https://opensource.org/licenses/BSD-3-Clause)
 
-# 🪐 📄 Jupyter Server Nbmodel
+# 🪐 📄 JupyterLab Run Queue
 
 [![Built and maintained by Datalayer](https://img.shields.io/badge/Built%20and%20maintained%20by-Datalayer%20%C2%B7%20datalayer.ai-1ABC9C?style=for-the-badge&logo=jupyter&logoColor=white&labelColor=0E7C6B)](https://datalayer.ai)
 
@@ -40,18 +40,18 @@ the [Datalayer plugin](https://github.com/datalayer/jupyter-mcp-server/tree/main
 **Free and open source, BSD 3-Clause** — install it in your own Jupyter, no account needed.
 Built and maintained by [**Datalayer**](https://datalayer.ai), where the same durable execution powers always-on Notebooks that humans and AI agents work in together.
 
-[![Install from PyPI](https://img.shields.io/badge/pip%20install-jupyter__server__nbmodel-306998?style=for-the-badge&logo=python&logoColor=white&labelColor=1E4064)](https://pypi.org/project/jupyter-server-nbmodel) [![Discover Datalayer](https://img.shields.io/badge/%E2%86%92%20Discover%20Datalayer-datalayer.ai-1ABC9C?style=for-the-badge&labelColor=0E7C6B)](https://datalayer.ai)
+[![Install from PyPI](https://img.shields.io/badge/pip%20install-jupyterlab__run__queue-306998?style=for-the-badge&logo=python&logoColor=white&labelColor=1E4064)](https://pypi.org/project/jupyterlab-run-queue) [![Discover Datalayer](https://img.shields.io/badge/%E2%86%92%20Discover%20Datalayer-datalayer.ai-1ABC9C?style=for-the-badge&labelColor=0E7C6B)](https://datalayer.ai)
 
 <p align="center">
-  <img src="https://assets.datalayer.tech/jupyter-server-nbmodel/nbmodel.gif" alt="Jupyter Server Nbmodel Demo" width="800"/>
+  <img src="https://assets.datalayer.tech/jupyter-server-nbmodel/nbmodel.gif" alt="JupyterLab Run Queue Demo" width="800"/>
   <br>
-  <em>Side-by-side comparison: Without jupyter_server_nbmodel (left), notebook execution stops when reloading the page; with jupyter_server_nbmodel (right), execution continues uninterrupted even after reload.</em>
+  <em>Side-by-side comparison: Without jupyterlab_run_queue (left), notebook execution stops when reloading the page; with jupyterlab_run_queue (right), execution continues uninterrupted even after reload.</em>
 </p>
 
 A Jupyter Server extension to execute code from the server-side Nbmodel to keep your sessions and outputs active.
 
-This extension is composed of a Python package named `jupyter_server_nbmodel`
-for the server extension and a NPM package named `@datalayer/jupyter-server-nbmodel`
+This extension is composed of a Python package named `jupyterlab_run_queue`
+for the server extension and a NPM package named `jupyterlab-run-queue`
 for the frontend extension. After installing the extension, run the snippet below in JupyterLab to try it.
 
 ```py
@@ -97,13 +97,13 @@ for i in tqdm(range(100)):
 To install the extension for use in JupyterLab or Notebook 7, execute:
 
 ```bash
-pip install "jupyter_server_nbmodel[lab]"
+pip install "jupyterlab_run_queue[lab]"
 ```
 
 For API-only use:
 
 ```bash
-pip install jupyter_server_nbmodel
+pip install jupyterlab_run_queue
 ```
 
 ## Collaboration backend: Loro or Yjs
@@ -113,20 +113,20 @@ The notebook a cell writes its outputs into is a shared document. Two backends h
 | | `loro` (default) | `yjs` |
 | --- | --- | --- |
 | Rooms hosted by | this extension | `jupyter-collaboration` (`jupyter_server_ydoc`), which must be installed |
-| Install | `pip install jupyter_server_nbmodel` | `pip install "jupyter_server_nbmodel[yjs]"` |
+| Install | `pip install jupyterlab_run_queue` | `pip install "jupyterlab_run_queue[yjs]"` |
 | Room of a notebook | `PUT /api/loro/session/{path}` | `PUT /api/collaboration/session/{path}` |
 | WebSocket | `/api/loro/ws/notebook/{roomId}` | `/api/collaboration/room/{format}:{type}:{fileId}` |
 
 Loro is the default. To run with Yjs, set the flag, in any of these ways:
 
 ```bash
-jupyter lab --Extension.collaboration_backend=yjs
-JUPYTER_SERVER_NBMODEL_COLLABORATION_BACKEND=yjs jupyter lab
+jupyter lab --RunQueueApp.collaboration_backend=yjs
+JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND=yjs jupyter lab
 ```
 
 ```python
 # jupyter_server_config.py
-c.Extension.collaboration_backend = "yjs"
+c.RunQueueApp.collaboration_backend = "yjs"
 ```
 
 With `yjs` everything behaves as before this flag existed; with `loro` the extension
@@ -160,7 +160,7 @@ seconds (1 by default), and again whenever they are saved.
 
 ### In JupyterLab
 
-The server writes its backend to the page (`nbmodelCollaborationBackend`), and the
+The server writes its backend to the page (`runQueueCollaborationBackend`), and the
 JupyterLab extension follows it.
 
 With `loro`:
@@ -196,7 +196,7 @@ browser console the ones that were already active. Disable those with
 
 ### Settings
 
-| Setting (`c.Extension.…`) | Default | |
+| Setting (`c.RunQueueApp.…`) | Default | |
 | --- | --- | --- |
 | `collaboration_backend` | `loro` | `loro` or `yjs` |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
@@ -210,7 +210,7 @@ browser console the ones that were already active. Disable those with
 To remove the extension, execute:
 
 ```bash
-pip uninstall jupyter_server_nbmodel
+pip uninstall jupyterlab_run_queue
 ```
 
 ## Troubleshoot
@@ -358,13 +358,13 @@ The `jlpm` command is JupyterLab's pinned version of
 
 ```bash
 # Clone the repo to your local environment
-# Change directory to the jupyter_server_nbmodel directory
+# Change directory to the jupyterlab_run_queue directory
 # Install package in development mode
 pip install -e ".[test]"
 # Link your development version of the extension with JupyterLab
 jupyter labextension develop . --overwrite
 # Server extension must be manually installed in develop mode
-jupyter server extension enable jupyter_server_nbmodel
+jupyter server extension enable jupyterlab_run_queue
 # Rebuild extension Typescript source after making changes
 jlpm build
 ```
@@ -390,13 +390,13 @@ jupyter lab build --minimize=False
 
 ```bash
 # Server extension must be manually disabled in develop mode
-jupyter server extension disable jupyter_server_nbmodel
-pip uninstall jupyter_server_nbmodel
+jupyter server extension disable jupyterlab_run_queue
+pip uninstall jupyterlab_run_queue
 ```
 
 In development mode, you will also need to remove the symlink created by `jupyter labextension develop`
 command. To find its location, you can run `jupyter labextension list` to figure out where the `labextensions`
-folder is located. Then you can remove the symlink named `jupyter-server-nbmodel` within that folder.
+folder is located. Then you can remove the symlink named `jupyterlab-run-queue` within that folder.
 
 ### Testing the extension
 
@@ -479,16 +479,16 @@ To run the python tests, use:
 pytest
 
 # To test a specific file
-pytest jupyter_server_nbmodel/tests/test_handlers.py
+pytest jupyterlab_run_queue/tests/test_handlers.py
 
 # To run a specific test
-pytest jupyter_server_nbmodel/tests/test_handlers.py -k "test_post_execute"
+pytest jupyterlab_run_queue/tests/test_handlers.py -k "test_post_execute"
 ```
 
 ### Development uninstall
 
 ```bash
-pip uninstall jupyter_server_nbmodel
+pip uninstall jupyterlab_run_queue
 ```
 
 ### Packaging the extension

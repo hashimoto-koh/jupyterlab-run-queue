@@ -145,7 +145,7 @@ export function followAccess(
 }
 
 export const sharedModelBinding: JupyterFrontEndPlugin<void> = {
-  id: '@datalayer/jupyter-server-nbmodel:shared-model-binding',
+  id: 'jupyterlab-run-queue:shared-model-binding',
   description:
     'Binds an editor to its shared model: a Loro cell or a Yjs text.',
   autoStart: true,
@@ -157,7 +157,7 @@ export const sharedModelBinding: JupyterFrontEndPlugin<void> = {
 };
 
 export const loroNotebook: JupyterFrontEndPlugin<void> = {
-  id: '@datalayer/jupyter-server-nbmodel:loro-notebook',
+  id: 'jupyterlab-run-queue:loro-notebook',
   description:
     'Opens notebooks on their Loro room when the server keeps them in Loro.',
   autoStart: true,
@@ -179,7 +179,7 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
     const registry = drive?.contentProviderRegistry;
     if (!drive || !registry) {
       throw new Error(
-        'jupyter-server-nbmodel: the default drive takes no content provider; ' +
+        'jupyterlab-run-queue: the default drive takes no content provider; ' +
           'the Loro backend needs JupyterLab 4.4 or later.'
       );
     }
@@ -190,9 +190,7 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
       identity: async () => {
         await users.ready;
         if (!users.identity) {
-          throw new Error(
-            'jupyter-server-nbmodel: the server gave no identity.'
-          );
+          throw new Error('jupyterlab-run-queue: the server gave no identity.');
         }
         return users.identity;
       },
@@ -210,8 +208,8 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
     void app.started.then(useLoro);
     if (active.length > 0) {
       console.error(
-        `[jupyter-server-nbmodel] The server keeps notebooks in Loro, and these Yjs plugins were already active: ${active.join(', ')}. ` +
-          'Disable them (jupyter labextension disable <id>), or start the server with --Extension.collaboration_backend=yjs.'
+        `[jupyterlab-run-queue] The server keeps notebooks in Loro, and these Yjs plugins were already active: ${active.join(', ')}. ` +
+          'Disable them (jupyter labextension disable <id>), or start the server with --RunQueueApp.collaboration_backend=yjs.'
       );
     }
 
@@ -229,7 +227,7 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
     tracker.widgetAdded.connect((_sender, panel) => follow(panel));
     tracker.forEach(follow);
     console.log(
-      'JupyterLab extension jupyter-server-nbmodel opens notebooks on Loro.'
+      'JupyterLab extension jupyterlab-run-queue opens notebooks on Loro.'
     );
   }
 };

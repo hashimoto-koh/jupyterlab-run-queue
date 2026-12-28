@@ -10,7 +10,7 @@ import { PageConfig } from '@jupyterlab/coreutils';
 export type CollaborationBackend = 'loro' | 'yjs';
 
 /** The page config option the server extension writes its backend to. */
-export const BACKEND_OPTION = 'nbmodelCollaborationBackend';
+export const BACKEND_OPTION = 'runQueueCollaborationBackend';
 
 /**
  * The backend the server runs with, as its page says. A page that does not
@@ -24,8 +24,8 @@ export function collaborationBackend(): CollaborationBackend {
   }
   throw new Error(
     backend
-      ? `jupyter-server-nbmodel: unknown collaboration backend "${backend}".`
-      : 'jupyter-server-nbmodel: the server did not say its collaboration backend. ' +
+      ? `jupyterlab-run-queue: unknown collaboration backend "${backend}".`
+      : 'jupyterlab-run-queue: the server did not say its collaboration backend. ' +
         'The server extension and the JupyterLab extension must be the same version.'
   );
 }

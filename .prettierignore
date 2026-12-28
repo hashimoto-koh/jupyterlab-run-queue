@@ -3,7 +3,7 @@ node_modules
 **/lib
 **/package.json
 !/package.json
-jupyter_server_nbmodel
+jupyterlab_run_queue
 README.md
 # The documentation site is a Docusaurus project with its own conventions.
 docs

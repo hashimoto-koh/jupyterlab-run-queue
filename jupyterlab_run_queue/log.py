@@ -16,7 +16,7 @@ class _ExtensionLogger:
     def get_logger(cls) -> logging.Logger:
         if cls._LOGGER is None:
             app = Application.instance()
-            cls._LOGGER = logging.getLogger(f"{app.log.name!s}.jupyter_server_nb_model")
+            cls._LOGGER = logging.getLogger(f"{app.log.name!s}.jupyterlab_run_queue")
             Application.clear_instance()
 
         return cls._LOGGER

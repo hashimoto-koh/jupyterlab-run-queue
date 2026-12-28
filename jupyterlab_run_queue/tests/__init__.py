@@ -2,4 +2,4 @@
 #
 # Distributed under the terms of the Modified BSD License.
 
-"""Python unit tests for jupyter_server_nbmodel."""
+"""Python unit tests for jupyterlab_run_queue."""

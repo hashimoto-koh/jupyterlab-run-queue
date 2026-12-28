@@ -32,10 +32,10 @@ from loro_sync._loro import LoroError, loro_call
 from nbmodel import NotebookModel, new_cell_id
 from tornado.web import HTTPError
 
-from jupyter_server_nbmodel.log import get_logger
+from jupyterlab_run_queue.log import get_logger
 
 #: Origin of the commit that brings a change of the file into the room.
-FILE_ORIGIN = "jupyter-server-nbmodel:file"
+FILE_ORIGIN = "jupyterlab-run-queue:file"
 
 # Set by Jupyter on read, from the notebook's signature; never written to the file.
 _TRANSIENT_CELL_METADATA = ("trusted",)

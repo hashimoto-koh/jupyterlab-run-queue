@@ -1,5 +1,5 @@
 {
-  "title": "Jupyter Server Nbmodel",
+  "title": "JupyterLab Run Queue",
   "description": "Execution of the notebook cells on the Jupyter Server.",
   "type": "object",
   "properties": {

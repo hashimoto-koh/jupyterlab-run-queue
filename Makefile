@@ -37,4 +37,4 @@ publish-pypi: # publish the pypi package
 	@exec echo
 	@exec echo twine upload ./dist/*-py3-none-any.whl
 	@exec echo
-	@exec echo https://pypi.org/project/jupyter-server-nbmodel/#history
+	@exec echo https://pypi.org/project/jupyterlab-run-queue/#history

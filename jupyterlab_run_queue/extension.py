@@ -14,29 +14,29 @@ from jupyter_server.extension.application import ExtensionApp
 from jupyter_server.services.kernels.handlers import _kernel_id_regex
 from traitlets import Enum, Float, Unicode, default
 
-from jupyter_server_nbmodel.execution_stack import ExecutionStack
-from jupyter_server_nbmodel.handlers import (
+from jupyterlab_run_queue.execution_stack import ExecutionStack
+from jupyterlab_run_queue.handlers import (
     ExecuteHandler,
     InputHandler,
     OutputRecoverySettingHandler,
     RequestHandler,
 )
-from jupyter_server_nbmodel.log import get_logger
-from jupyter_server_nbmodel.resolver import BACKEND_LORO, BACKENDS
+from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.resolver import BACKEND_LORO, BACKENDS
 
 RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
 
 #: Environment variable naming the collaboration backend, `loro` or `yjs`.
-BACKEND_ENV = "JUPYTER_SERVER_NBMODEL_COLLABORATION_BACKEND"
+BACKEND_ENV = "JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND"
 
 STOP_TIMEOUT = 3
 
 REQUEST_ID_REGEX = r"(?P<request_id>\w+-\w+-\w+-\w+-\w+)"
 
 
-class Extension(ExtensionApp):
+class RunQueueApp(ExtensionApp):
 
-    name = "jupyter_server_nbmodel"
+    name = "jupyterlab_run_queue"
 
     collaboration_backend = Enum(
         BACKENDS,
@@ -45,7 +45,7 @@ class Extension(ExtensionApp):
             "The CRDT the shared notebooks are held in. `loro` (the default): this "
             "extension hosts the notebook rooms itself, at /api/loro. `yjs`: the rooms "
             "are those of jupyter-collaboration (jupyter_server_ydoc), which must be "
-            "installed. On the command line: --Extension.collaboration_backend=yjs. "
+            "installed. On the command line: --RunQueueApp.collaboration_backend=yjs. "
             f"Defaults to the {BACKEND_ENV} environment variable."
         ),
     )
@@ -122,7 +122,7 @@ class Extension(ExtensionApp):
     )
 
     def _yjs_resolver(self):
-        from jupyter_server_nbmodel.resolver import YjsDocumentResolver
+        from jupyterlab_run_queue.resolver import YjsDocumentResolver
 
         rtc_extensions = self.serverapp.extension_manager.extension_apps.get(
             RTC_EXTENSIONAPP_NAME, set()
@@ -135,13 +135,13 @@ class Extension(ExtensionApp):
         return YjsDocumentResolver(next(iter(rtc_extensions)))
 
     def _loro_service(self):
-        from jupyter_server_nbmodel.loro_service import LoroRoomService
+        from jupyterlab_run_queue.loro_service import LoroRoomService
 
         snapshot_dir = self.loro_snapshot_dir
         if not snapshot_dir:
             root_dir = os.path.abspath(self.serverapp.root_dir)
             name = hashlib.sha256(root_dir.encode("utf-8")).hexdigest()[:16]
-            snapshot_dir = str(Path(jupyter_data_dir()) / "nbmodel_loro" / name)
+            snapshot_dir = str(Path(jupyter_data_dir()) / "jupyterlab_run_queue" / name)
         settings = self.serverapp.web_app.settings
         return LoroRoomService(
             self.serverapp.contents_manager,
@@ -157,7 +157,7 @@ class Extension(ExtensionApp):
     def initialize_handlers(self):
         self.loro_service = None
         if self.collaboration_backend == BACKEND_LORO:
-            from jupyter_server_nbmodel.loro_handlers import (
+            from jupyterlab_run_queue.loro_handlers import (
                 LoroSessionHandler,
                 room_websocket_handler,
             )
@@ -182,10 +182,10 @@ class Extension(ExtensionApp):
         get_logger().info("Collaboration backend: %s", self.collaboration_backend)
         # For the other extensions of this server.
         web_settings = self.serverapp.web_app.settings
-        web_settings["nbmodel_collaboration_backend"] = self.collaboration_backend
-        web_settings["nbmodel_loro_service"] = self.loro_service
+        web_settings["run_queue_collaboration_backend"] = self.collaboration_backend
+        web_settings["run_queue_loro_service"] = self.loro_service
         # For the JupyterLab extension: which shared model a notebook opens with.
-        web_settings.setdefault("page_config_data", {})["nbmodelCollaborationBackend"] = (
+        web_settings.setdefault("page_config_data", {})["runQueueCollaborationBackend"] = (
             self.collaboration_backend
         )
         self._execution_stack = ExecutionStack(
@@ -212,7 +212,7 @@ class Extension(ExtensionApp):
                     {"execution_stack": self._execution_stack},
                 ),
                 (
-                    "/api/nbmodel/settings/output-recovery",
+                    "/api/run-queue/settings/output-recovery",
                     OutputRecoverySettingHandler,
                     {},
                 ),

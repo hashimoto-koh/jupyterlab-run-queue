@@ -25,7 +25,7 @@ def mock_client():
 @pytest.fixture
 def execution_stack():
     """Create an ExecutionStack instance with mocked dependencies."""
-    from jupyter_server_nbmodel.execution_stack import ExecutionStack
+    from jupyterlab_run_queue.execution_stack import ExecutionStack
 
     manager = MagicMock()
     ydoc_extension = None

@@ -2,7 +2,7 @@
 #
 # Distributed under the terms of the Modified BSD License.
 
-"$id": https://events.jupyter.org/jupyter_server_nbmodel/cell_execution/v1
+"$id": https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1
 version: "1"
 title: Cell Execution activities
 personal-data: true

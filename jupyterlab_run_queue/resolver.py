@@ -8,7 +8,7 @@ The execution code knows nothing of the collaboration backend: it asks a
 `DocumentResolver` for the cell being executed and writes through the
 `CellHandle` it gets back. There is one resolver per backend: `YjsDocumentResolver`
 here (over ``jupyter_server_ydoc``) and ``LoroDocumentResolver`` in
-`jupyter_server_nbmodel.loro_service`.
+`jupyterlab_run_queue.loro_service`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from __future__ import annotations
 import typing as t
 from contextlib import contextmanager
 
-from jupyter_server_nbmodel.log import get_logger
+from jupyterlab_run_queue.log import get_logger
 
 if t.TYPE_CHECKING:
     try:

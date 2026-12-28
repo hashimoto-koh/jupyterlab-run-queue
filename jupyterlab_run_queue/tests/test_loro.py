@@ -17,9 +17,9 @@ from loro_sync.kinds.notebook import NotebookHandler
 from nbmodel import NotebookModel
 from tornado.httpclient import HTTPClientError
 
-from jupyter_server_nbmodel.loro_service import path_room_id, room_id_path
-from jupyter_server_nbmodel.loro_store import merge_notebook, normalize_notebook
-from jupyter_server_nbmodel.tests.test_handlers import (
+from jupyterlab_run_queue.loro_service import path_room_id, room_id_path
+from jupyterlab_run_queue.loro_store import merge_notebook, normalize_notebook
+from jupyterlab_run_queue.tests.test_handlers import (
     TEST_TIMEOUT,
     pending_kernel_is_ready,  # noqa: F401 - fixture
     wait_for_request,
@@ -66,8 +66,8 @@ def jp_server_config(jp_server_config, use_file_ids):
         "jupyter_server_fileid": use_file_ids,
     }
     config["ServerApp"] = server
-    config["Extension"] = {
-        **config["Extension"],
+    config["RunQueueApp"] = {
+        **config["RunQueueApp"],
         "loro_save_delay": 0.2,
         "loro_file_poll_interval": 0.2,
     }
@@ -76,7 +76,7 @@ def jp_server_config(jp_server_config, use_file_ids):
 
 @pytest.fixture
 def service(jp_serverapp):
-    return jp_serverapp.web_app.settings["nbmodel_loro_service"]
+    return jp_serverapp.web_app.settings["run_queue_loro_service"]
 
 
 @pytest.fixture
@@ -153,29 +153,29 @@ def _ids(model):
 async def test_backend_flag_selects_the_routes(jp_serverapp, jp_fetch, collaboration_backend):
     """Loro hosts its own rooms; with Yjs there is no Loro route at all."""
     settings = jp_serverapp.web_app.settings
-    assert settings["nbmodel_collaboration_backend"] == collaboration_backend
+    assert settings["run_queue_collaboration_backend"] == collaboration_backend
     # What the JupyterLab extension reads from the page.
-    assert settings["page_config_data"]["nbmodelCollaborationBackend"] == collaboration_backend
+    assert settings["page_config_data"]["runQueueCollaborationBackend"] == collaboration_backend
     if collaboration_backend == "loro":
-        assert settings["nbmodel_loro_service"] is not None
+        assert settings["run_queue_loro_service"] is not None
         # No jupyter-collaboration in the server.
         assert "jupyter_server_ydoc" not in settings
     else:
-        assert settings["nbmodel_loro_service"] is None
+        assert settings["run_queue_loro_service"] is None
         with pytest.raises(HTTPClientError) as error:
             await jp_fetch("api", "loro", "session", "test.ipynb", method="PUT", body="{}")
         assert error.value.code == 404
 
 
 def test_backend_defaults_to_the_environment(monkeypatch):
-    from jupyter_server_nbmodel.extension import BACKEND_ENV, Extension
+    from jupyterlab_run_queue.extension import BACKEND_ENV, RunQueueApp
 
-    assert Extension().collaboration_backend == "loro"
+    assert RunQueueApp().collaboration_backend == "loro"
     monkeypatch.setenv(BACKEND_ENV, "yjs")
-    assert Extension().collaboration_backend == "yjs"
+    assert RunQueueApp().collaboration_backend == "yjs"
     monkeypatch.setenv(BACKEND_ENV, "automerge")
     with pytest.raises(ValueError, match="must be one of"):
-        Extension().collaboration_backend  # noqa: B018
+        RunQueueApp().collaboration_backend  # noqa: B018
 
 
 # -- the session route
@@ -594,7 +594,7 @@ async def test_two_clients_see_the_outputs_of_a_server_side_execution(
             await eventually(lambda seen=seen: seen.get_execution_count("run") == 1)
             assert seen.get_outputs("run") == expected
             assert seen.get_execution_state("run") == "idle"
-            assert "jupyter_server_nbmodel" not in seen.get_cell_metadata("run")
+            assert "jupyterlab_run_queue" not in seen.get_cell_metadata("run")
 
         # Everything came from the room, and in far fewer updates than the
         # kernel sent messages.

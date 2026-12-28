@@ -213,7 +213,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
             (cell as CodeCell).outputArea.model.clear();
           } catch (reason) {
             console.warn(
-              '[jupyter-server-nbmodel] Failed to clear the outputs of the cell.',
+              '[jupyterlab-run-queue] Failed to clear the outputs of the cell.',
               reason
             );
           }
@@ -222,7 +222,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
             sharedModelUpdates += 1;
             if (sharedModelUpdates <= 3) {
               console.debug(
-                '[jupyter-server-nbmodel] Received shared cell update',
+                '[jupyterlab-run-queue] Received shared cell update',
                 {
                   cellId,
                   documentId,
@@ -254,7 +254,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
            * server; see where it is built above.
            */
           const recoverOutputs = isOutputRecoveryEnabled() || !documentPath;
-          console.info('[jupyter-server-nbmodel] Executing cell', {
+          console.info('[jupyterlab-run-queue] Executing cell', {
             cellId,
             documentId,
             documentPath,
@@ -314,7 +314,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
              * ellipsis in every report. A string cannot be collapsed.
              */
             console.debug(
-              `[jupyter-server-nbmodel] Execution completed: cell=${cellId} ` +
+              `[jupyterlab-run-queue] Execution completed: cell=${cellId} ` +
                 `http=${response.status} status=${String(data['status'])} ` +
                 `serverOutputs=${serverOutputs.length} ` +
                 `sharedOutputs=${sharedOutputs.length} ` +
@@ -344,7 +344,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
               (outputsMissing || executionCountMissing)
             ) {
               console.warn(
-                '[jupyter-server-nbmodel] Reconciling missing server execution update',
+                '[jupyterlab-run-queue] Reconciling missing server execution update',
                 {
                   cellId,
                   documentId,

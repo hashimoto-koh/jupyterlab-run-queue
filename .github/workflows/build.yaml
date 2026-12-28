@@ -47,10 +47,10 @@ jobs:
         set -eux
         python -m pip install .[test]
         jupyter server extension list
-        jupyter server extension list 2>&1 | grep -ie "jupyter_server_nbmodel.*OK"
+        jupyter server extension list 2>&1 | grep -ie "jupyterlab_run_queue.*OK"
 
         jupyter labextension list
-        jupyter labextension list 2>&1 | grep -ie "jupyter-server-nbmodel.*OK"
+        jupyter labextension list 2>&1 | grep -ie "jupyterlab-run-queue.*OK"
 
         python -m jupyterlab.browser_check
 
@@ -65,13 +65,13 @@ jobs:
 
         pip install build
         python -m build
-        pip uninstall -y "jupyter_server_nbmodel" jupyterlab
+        pip uninstall -y "jupyterlab_run_queue" jupyterlab
 
     - name: Upload extension packages
       uses: actions/upload-artifact@v7
       with:
         name: extension-artifacts
-        path: dist/jupyter_server_nbmodel*
+        path: dist/jupyterlab_run_queue*
         if-no-files-found: error
 
   # Builds the packages a release publishes, the way a release builds them,
@@ -111,9 +111,9 @@ jobs:
       run: |
         set -euo pipefail
         version="$(node -p "require('./package.json').version")"
-        tarball="dist/npm/datalayer-jupyter-server-nbmodel-${version}.tgz"
-        wheel="dist/python/jupyter_server_nbmodel-${version}-py3-none-any.whl"
-        sdist="dist/python/jupyter_server_nbmodel-${version}.tar.gz"
+        tarball="dist/npm/jupyterlab-run-queue-${version}.tgz"
+        wheel="dist/python/jupyterlab_run_queue-${version}-py3-none-any.whl"
+        sdist="dist/python/jupyterlab_run_queue-${version}.tar.gz"
         test -f "$tarball"
         test -f "$wheel"
         test -f "$sdist"
@@ -134,18 +134,18 @@ jobs:
         grep -q '^package/lib/index\.js$' "$RUNNER_TEMP/npm-files.txt"
         grep -q '^package/style/index\.js$' "$RUNNER_TEMP/npm-files.txt"
 
-        labextension="jupyter_server_nbmodel-${version}.data/data/share/jupyter/labextensions/@datalayer/jupyter-server-nbmodel"
+        labextension="jupyterlab_run_queue-${version}.data/data/share/jupyter/labextensions/jupyterlab-run-queue"
         for file in package.json install.json static/style.js; do
           grep -qF "$labextension/$file" "$RUNNER_TEMP/wheel-files.txt"
         done
-        grep -qF "etc/jupyter/jupyter_server_config.d/jupyter_server_nbmodel.json" "$RUNNER_TEMP/wheel-files.txt"
-        grep -qF "jupyter_server_nbmodel/labextension/static/style.js" "$RUNNER_TEMP/sdist-files.txt"
+        grep -qF "etc/jupyter/jupyter_server_config.d/jupyterlab_run_queue.json" "$RUNNER_TEMP/wheel-files.txt"
+        grep -qF "jupyterlab_run_queue/labextension/static/style.js" "$RUNNER_TEMP/sdist-files.txt"
 
         # The labextension and the Python package carry the version too.
         labextension_version="$(unzip -p "$wheel" "$labextension/package.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
         echo "npm=$version labextension=$labextension_version"
         test "$version" = "$labextension_version"
-        unzip -p "$wheel" jupyter_server_nbmodel/_version.py | grep -qF "'$version'"
+        unzip -p "$wheel" jupyterlab_run_queue/_version.py | grep -qF "'$version'"
 
     - name: Upload the npm package
       uses: actions/upload-artifact@v7
@@ -181,14 +181,14 @@ jobs:
         sudo rm -rf $(which node)
         sudo rm -rf $(which node)
 
-        pip install "jupyterlab>=4.0.0,<5" jupyter_server_nbmodel*.whl
+        pip install "jupyterlab>=4.0.0,<5" jupyterlab_run_queue*.whl
 
 
         jupyter server extension list
-        jupyter server extension list 2>&1 | grep -ie "jupyter_server_nbmodel.*OK"
+        jupyter server extension list 2>&1 | grep -ie "jupyterlab_run_queue.*OK"
 
         jupyter labextension list
-        jupyter labextension list 2>&1 | grep -ie "jupyter-server-nbmodel.*OK"
+        jupyter labextension list 2>&1 | grep -ie "jupyterlab-run-queue.*OK"
         python -m jupyterlab.browser_check --no-browser-test
 
   integration-tests:
@@ -215,7 +215,7 @@ jobs:
     - name: Install the extension
       run: |
         set -eux
-        python -m pip install "jupyterlab>=4.0.0,<5" jupyter_server_nbmodel*.whl
+        python -m pip install "jupyterlab>=4.0.0,<5" jupyterlab_run_queue*.whl
 
     - name: Install dependencies
       working-directory: ui-tests
@@ -244,7 +244,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: jupyter_server_nbmodel-playwright-tests
+        name: jupyterlab_run_queue-playwright-tests
         path: |
           ui-tests/test-results
           ui-tests/playwright-report

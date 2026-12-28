@@ -15,7 +15,7 @@ module.exports = tseslint.config(
       'coverage/**',
       'dist/**',
       'docs/**',
-      'jupyter_server_nbmodel/**',
+      'jupyterlab_run_queue/**',
       'lib/**',
       'node_modules/**',
       'ui-tests/**',
