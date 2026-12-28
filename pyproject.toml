@@ -38,8 +38,6 @@ yjs = [
 ]
 lab = [
   "jupyterlab",
-  "jupyter-docprovider",
-  "jupyter-server-ydoc",
 ]
 test = [
   "ipykernel",

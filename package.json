@@ -1,6 +1,6 @@
 {
     "name": "jupyterlab-run-queue",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "description": "Runs notebook cells on the Jupyter server, in order, with or without a browser connected.",
     "keywords": [
         "jupyter",
