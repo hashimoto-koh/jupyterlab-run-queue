@@ -13,10 +13,10 @@ import type { NotebookQueue } from './notebookQueue';
 import { IResult, RequestError } from './requestServer';
 
 /** Why the server removed a result, by the cause it gives. */
-const REMOVED: { [cause: string]: string } = {
-  too_old: 'it is too old',
-  kernel_limit: 'newer results of the same kernel took its place',
-  total_limit: 'newer results took its place'
+export const REMOVED: { [cause: string]: string } = {
+  too_old: 'the time results are kept is over',
+  kernel_limit: 'newer results of the same kernel took the place',
+  total_limit: 'newer results took the place'
 };
 
 /** Put the outputs and the number of an execution in its cell. */
@@ -38,7 +38,8 @@ export async function showResult(
   queue: NotebookQueue,
   { request_id }: IResult,
   rendermime: IRenderMimeRegistry,
-  cell: CodeCell
+  /** None when it is not in the notebook any more. */
+  cell: CodeCell | null
 ): Promise<void> {
   let result: IResult;
   try {
@@ -62,7 +63,10 @@ export async function showResult(
   });
   body.addClass('jp-RunQueue-result');
   const writable =
-    !cell.isDisposed && !cell.model.sharedModel.isDisposed && !cell.readOnly;
+    cell &&
+    !cell.isDisposed &&
+    !cell.model.sharedModel.isDisposed &&
+    !cell.readOnly;
   const answer = await showDialog({
     title: 'Result kept on the server',
     body,
@@ -71,7 +75,7 @@ export async function showResult(
       ...(writable ? [Dialog.okButton({ label: 'Put in the cell' })] : [])
     ]
   });
-  if (answer.button.accept && !cell.isDisposed) {
+  if (answer.button.accept && cell && !cell.isDisposed) {
     applyResult(cell, outputs, result.execution_count);
   }
 }

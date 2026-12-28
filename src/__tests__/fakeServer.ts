@@ -6,6 +6,7 @@
 
 import { ServerConnection } from '@jupyterlab/services';
 import { Signal } from '@lumino/signaling';
+import { codeDigest } from '../digest';
 
 type Reply = { status: number; body?: any };
 type Intercept = (
@@ -30,6 +31,10 @@ export class FakeServer {
   ended: any[] = [];
   batches = new Map<string, any>();
   calls: { method: string; path: string; body: any }[] = [];
+  expired: any[] = [];
+  otherActive = false;
+  /** The changes of what waits that were made, by their operation ids. */
+  operations = new Map<string, any>();
   /** Changes an answer, or loses it. */
   intercept: Intercept | null = null;
 
@@ -75,6 +80,37 @@ export class FakeServer {
     return this.calls
       .filter(({ path }) => path.endsWith('/batches'))
       .map(({ body }) => body.cells.map((cell: any) => cell.code));
+  }
+
+  /** The code of what waits. */
+  waiting(): string[] {
+    return this.active
+      .filter(r => r.state === 'queued')
+      .map(r => `${r.cell_id}: ${r.excerpt}`);
+  }
+
+  /** The changes asked for, by their method and the end of their path. */
+  changes(): string[] {
+    return this.calls
+      .filter(
+        ({ method, path }) =>
+          method === 'PATCH' ||
+          method === 'DELETE' ||
+          /(remove|stop-after-current)$/.test(path)
+      )
+      .map(({ method, path }) => `${method} ${path.split('/').pop()}`);
+  }
+
+  /** Give what waits of a cell another code, as any page may. */
+  edit(cellId: string, code: string): void {
+    for (const request of this.active) {
+      if (request.cell_id === cellId && request.state === 'queued') {
+        request.excerpt = code;
+        request.code_digest = codeDigest(code).slice(0, 16);
+        request.version += 1;
+      }
+    }
+    this._revision += 1;
   }
 
   queued(): string[] {
@@ -126,7 +162,7 @@ export class FakeServer {
           generation: this.generation,
           epoch: this.epoch,
           revision: this._revision,
-          other_execution_active: false,
+          other_execution_active: this.otherActive,
           requests: this.active
         }
       };
@@ -150,6 +186,7 @@ export class FakeServer {
         version: 1,
         state: 'queued',
         input_id: null,
+        code_digest: codeDigest(cell.code).slice(0, 16),
         excerpt: cell.code
       }));
       this.active.push(...requests);
@@ -158,6 +195,9 @@ export class FakeServer {
       return { status: 202, body: { requests } };
     }
     const [, , , , kind, id] = path.split('/');
+    if (kind === 'queued' || kind === 'stop-after-current') {
+      return this._change(method, id, body, refuse);
+    }
     if (kind === 'batches') {
       const known = this.batches.get(id);
       return known
@@ -172,7 +212,7 @@ export class FakeServer {
           (ids.length === 0 || ids.includes(r.request_id)) &&
           (!batch || r.batch_id === batch)
       );
-      return { status: 200, body: { results } };
+      return { status: 200, body: { results, expired: this.expired } };
     }
     if (path.includes('/results/')) {
       const wanted = path.split('/').pop();
@@ -187,6 +227,59 @@ export class FakeServer {
       return { status: 200, body: {} };
     }
     throw new Error(`Unexpected ${method} ${path}`);
+  }
+
+  private _change(
+    method: string,
+    id: string | undefined,
+    body: any,
+    refuse: (status: number, reason: string) => Reply
+  ): Reply {
+    const take = (which: (request: any) => boolean): string[] => {
+      const taken = this.active.filter(r => r.state === 'queued' && which(r));
+      taken.forEach(r =>
+        this.end('cancelled', { started: null }, this.active.indexOf(r))
+      );
+      return taken.map(r => r.request_id);
+    };
+    if (method === 'DELETE') {
+      const waited = this.active.find(r => r.request_id === id);
+      if (waited && waited.state !== 'queued') {
+        return refuse(409, 'not_queued');
+      }
+      return take(r => r.request_id === id).length > 0
+        ? { status: 200, body: {} }
+        : refuse(404, 'unknown_request');
+    }
+    if (body.generation !== this.generation) {
+      return refuse(409, 'generation_mismatch');
+    }
+    const known = this.operations.get(body.operation_id);
+    if (known) {
+      return { status: 200, body: known };
+    }
+    if (!body.operation_id.startsWith(`${this.epoch}.`)) {
+      return refuse(410, 'epoch_expired');
+    }
+    const asSeen = ({ cell_id, requests }: any): boolean => {
+      const waiting = this.active
+        .filter(r => r.cell_id === cell_id && r.state === 'queued')
+        .map(({ request_id, version }) => ({ request_id, version }));
+      return JSON.stringify(waiting) === JSON.stringify(requests);
+    };
+    if (body.cells && !body.cells.every(asSeen)) {
+      return refuse(409, 'queue_changed');
+    }
+    let answer: any;
+    if (method === 'PATCH') {
+      body.cells.forEach((cell: any) => this.edit(cell.cell_id, cell.code));
+      answer = { edited: body.cells.flatMap((cell: any) => cell.requests) };
+    } else {
+      const ids = body.cells?.map((cell: any) => cell.cell_id);
+      answer = { removed: take(r => !ids || ids.includes(r.cell_id)) };
+    }
+    this.operations.set(body.operation_id, answer);
+    return { status: 200, body: answer };
   }
 
   private _ids = 0;

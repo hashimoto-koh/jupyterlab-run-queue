@@ -42,8 +42,8 @@ export interface IRequest {
   state: RequestState;
   input_id: string | null;
   excerpt: string;
-  /** SHA-256 of the code, once it runs. */
-  code_digest?: string;
+  /** The start of the SHA-256 of its code; a result has it all. */
+  code_digest: string;
 }
 
 /** The queue of a kernel, as one notebook may see it. */
@@ -52,7 +52,37 @@ export interface IQueue {
   epoch: string;
   revision: number;
   other_execution_active: boolean;
+  /** When the server stops the kernel by itself; null if it does not. */
+  idle_shutdown?: IIdleShutdown | null;
   requests: IRequest[];
+}
+
+export interface IIdleShutdown {
+  seconds: number;
+  /** Whether it does even while a cell runs. */
+  busy: boolean;
+  /** Whether it does even with a page open. */
+  connected: boolean;
+}
+
+/** A cell of the queue as this page saw it: its waiting requests. */
+export interface ISeenCell {
+  cell_id: string;
+  requests: { request_id: string; version: number }[];
+}
+
+export interface IEditedCell extends ISeenCell {
+  code: string;
+  tags: string[];
+}
+
+/** An execution whose result the server does not keep any more. */
+export interface IExpired {
+  request_id: string;
+  cell_id: string;
+  /** too_old, kernel_limit or total_limit. */
+  reason: string;
+  document_updated: boolean | null;
 }
 
 /** A request with everything but its code; `outputs` are those asked for. */
@@ -65,6 +95,8 @@ export interface IResult extends IRequest {
   outputs_incomplete: boolean;
   started: number | null;
   ended: number | null;
+  /** Why the server has it in memory only: low_space or write_failed. */
+  save_problem?: string | null;
   outputs?: any[];
   input?: { prompt: string; password: boolean };
 }
@@ -168,12 +200,70 @@ export class QueueClient {
     });
   }
 
-  /** The requests that ended among those, or of a batch, or last in each cell. */
+  /** The requests that ended among those, or of a batch. */
   async results(
-    query: { request_id: string[] } | { batch_id: string } | { latest: '1' }
+    query: { request_id: string[] } | { batch_id: string }
   ): Promise<IResult[]> {
     const path = ['documents', this.documentId, 'results'];
     return (await this._get(path, query)).results;
+  }
+
+  /** The last execution of each cell, and those that are not kept any more. */
+  latest(): Promise<{ results: IResult[]; expired?: IExpired[] }> {
+    return this._get(['documents', this.documentId, 'results'], {
+      latest: '1'
+    });
+  }
+
+  /** Take one request out before it starts. */
+  remove(
+    kernelId: string,
+    generation: string,
+    requestId: string
+  ): Promise<IRequest> {
+    return request(
+      this._settings,
+      ['kernels', kernelId, 'queued', requestId],
+      { document_id: this.documentId, generation },
+      undefined,
+      'DELETE'
+    );
+  }
+
+  /** Take out every request of the notebook that waits. */
+  async stopAfterCurrent(
+    kernelId: string,
+    generation: string,
+    operationId: string
+  ): Promise<string[]> {
+    const path = ['kernels', kernelId, 'stop-after-current'];
+    const body = { generation, operation_id: operationId };
+    return (await this._post(path, body)).removed;
+  }
+
+  /** Take out what waits of some cells: all of it, or nothing. */
+  async removeCells(
+    kernelId: string,
+    generation: string,
+    operationId: string,
+    cells: ISeenCell[]
+  ): Promise<string[]> {
+    const path = ['kernels', kernelId, 'queued', 'remove'];
+    const body = { generation, operation_id: operationId, cells };
+    return (await this._post(path, body)).removed;
+  }
+
+  /** Change the code of cells that wait: all of them, or none. */
+  async edit(
+    kernelId: string,
+    generation: string,
+    operationId: string,
+    cells: IEditedCell[]
+  ): Promise<string[]> {
+    const path = ['kernels', kernelId, 'queued'];
+    const body = { generation, operation_id: operationId, cells };
+    const { edited } = await this._post(path, body, 'PATCH');
+    return edited.map((item: { request_id: string }) => item.request_id);
   }
 
   private _get(path: string[], query: object = {}): Promise<any> {
@@ -183,11 +273,14 @@ export class QueueClient {
     });
   }
 
-  private _post(path: string[], body: object): Promise<any> {
-    return request(this._settings, path, undefined, {
-      document_id: this.documentId,
-      ...body
-    });
+  private _post(path: string[], body: object, method = 'POST'): Promise<any> {
+    return request(
+      this._settings,
+      path,
+      undefined,
+      { document_id: this.documentId, ...body },
+      method
+    );
   }
 }
 
@@ -195,7 +288,8 @@ async function request(
   settings: ServerConnection.ISettings,
   path: string[],
   query?: { [name: string]: string | string[] },
-  body?: object
+  body?: object,
+  method = body ? 'POST' : 'GET'
 ): Promise<any> {
   const url = URLExt.join(
     settings.baseUrl,
@@ -214,7 +308,7 @@ async function request(
     const response = await ServerConnection.makeRequest(
       query ? `${url}?${search}` : url,
       {
-        method: body ? 'POST' : 'GET',
+        method,
         signal: abort.signal,
         ...(body && { body: JSON.stringify(body) })
       },

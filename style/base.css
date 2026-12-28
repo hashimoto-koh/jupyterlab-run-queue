@@ -52,8 +52,144 @@
 }
 
 .jp-RunQueue-statusItem {
+  padding: 0 4px;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
   color: var(--jp-ui-font-color1);
   font-size: var(--jp-ui-font-size1);
   line-height: 24px;
   white-space: nowrap;
+}
+
+/*
+ * The panel. Adapted from jupyterlab-cell-queue:
+ * Copyright (c) 2026, jupyterlab-cell-queue contributors. BSD-3-Clause, see
+ * LICENSE-jupyterlab-cell-queue.
+ */
+.jp-RunQueue {
+  overflow: auto;
+  padding: 8px;
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  font-size: var(--jp-ui-font-size1);
+}
+
+.jp-RunQueue-title,
+.jp-RunQueue-subtitle {
+  margin: 0 0 4px;
+  font-size: var(--jp-ui-font-size2);
+  font-weight: 600;
+}
+
+.jp-RunQueue-summary {
+  margin: 0 0 8px;
+}
+
+.jp-RunQueue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.jp-RunQueue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jp-RunQueue-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  border-left: 3px solid var(--jp-border-color1);
+}
+
+.jp-RunQueue-item[data-state='running'] {
+  border-left-color: var(--jp-brand-color1);
+}
+
+.jp-RunQueue-item[data-state='input'],
+.jp-RunQueue-item[data-state='outdated'],
+.jp-RunQueue-item[data-state='sending'] {
+  border-left-color: var(--jp-warn-color1);
+}
+
+.jp-RunQueue-jump {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  padding: 4px 6px;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.jp-RunQueue-where {
+  flex: 1 1 auto;
+  font-weight: 600;
+}
+
+.jp-RunQueue-list:not(ol) .jp-RunQueue-where {
+  padding: 4px 6px;
+  font-weight: normal;
+}
+
+.jp-RunQueue-code {
+  overflow: hidden;
+  font-family: var(--jp-code-font-family);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jp-RunQueue-button {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--jp-border-color1);
+  border-radius: var(--jp-border-radius);
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  cursor: pointer;
+  font: inherit;
+}
+
+.jp-RunQueue-button:disabled {
+  color: var(--jp-ui-font-color2);
+  cursor: default;
+}
+
+.jp-RunQueue-jump:hover,
+.jp-RunQueue-button:hover:enabled {
+  background: var(--jp-layout-color2);
+}
+
+.jp-RunQueue button:focus-visible,
+.jp-RunQueue-list:focus-visible,
+button.jp-RunQueue-statusItem:focus-visible {
+  outline: 2px solid var(--jp-brand-color1);
+  outline-offset: -2px;
+}
+
+.jp-RunQueue [hidden] {
+  display: none;
+}
+
+.jp-RunQueue-notes {
+  margin-top: 8px;
+}
+
+.jp-RunQueue-line {
+  margin: 0 0 6px;
+  color: var(--jp-ui-font-color2);
+}
+
+.jp-RunQueue-results {
+  margin-top: 16px;
 }

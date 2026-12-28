@@ -8,7 +8,7 @@ import { CodeCell } from '@jupyterlab/cells';
 import type { NotebookPanel } from '@jupyterlab/notebook';
 import { JSONExt } from '@lumino/coreutils';
 import type { Panel } from '@lumino/widgets';
-import { codeDigest } from './digest';
+import { cellDigest } from './digest';
 import { EXECUTION_METADATA_KEY, executionOf } from './executionMetadata';
 import { showInput } from './inputPrompt';
 import type { ICellInQueue, NotebookQueue } from './notebookQueue';
@@ -18,6 +18,7 @@ import {
   untilShown
 } from './outputReconciliation';
 import type { IRequest, IResult } from './requestServer';
+import { EDIT_STATES, EditState, QueueEdits } from './queueEdits';
 import { applyResult, showResult } from './resultDialog';
 import { isOutputRecoveryEnabled } from './settings';
 
@@ -53,8 +54,11 @@ interface IPrompt {
 export class NotebookView {
   constructor(
     private readonly _panel: NotebookPanel,
-    private readonly _queue: NotebookQueue
+    private readonly _queue: NotebookQueue,
+    private readonly _edits: QueueEdits
   ) {
+    _edits.watch(_panel.content.node);
+    _edits.changed.connect(this._update, this);
     _queue.changed.connect(this._update, this);
     _queue.ended.connect(this._onEnded, this);
     _panel.content.modelContentChanged.connect(this._update, this);
@@ -70,6 +74,7 @@ export class NotebookView {
 
   private _onDisposed(): void {
     clearTimeout(this._timer);
+    this._edits.changed.disconnect(this._update, this);
     this._queue.changed.disconnect(this._update, this);
     this._queue.ended.disconnect(this._onEnded, this);
   }
@@ -97,7 +102,8 @@ export class NotebookView {
       }
       const id = cell.model.sharedModel.getId();
       const state = states.get(id);
-      this._drawStatus(cell, statusOf(cell, state));
+      const edit = state ? this._edits.stateOf(cell.model.sharedModel) : null;
+      this._drawStatus(cell, statusOf(cell, state, edit));
       this._drawNotes(cell, state?.active ?? null, this._queue.lastRun(id));
       this._drawInput(cell, id, state?.active ?? null);
       this._reset(cell, state?.active ?? null);
@@ -136,7 +142,7 @@ export class NotebookView {
     if (
       ran?.code_digest &&
       (active || shown) &&
-      this._digest(cell) !== ran.code_digest
+      !cellDigest(cell.model.sharedModel).startsWith(ran.code_digest)
     ) {
       notes.push('The code was changed after this execution started.');
     }
@@ -198,16 +204,6 @@ export class NotebookView {
       element.append(' ', button);
     }
     cell.node.appendChild(element);
-  }
-
-  private _digest(cell: CodeCell): string {
-    const source = cell.model.sharedModel.getSource();
-    let known = this._digests.get(cell);
-    if (known?.source !== source) {
-      known = { source, digest: codeDigest(source) };
-      this._digests.set(cell, known);
-    }
-    return known.digest;
   }
 
   // -- input
@@ -289,7 +285,8 @@ export class NotebookView {
   private _onEnded(_sender: NotebookQueue, result: IResult): void {
     this._live.add(result.request_id);
     const cell = this._cell(result.cell_id);
-    if (!cell || this._queue.lastRun(result.cell_id) !== result) {
+    const last = this._queue.lastRun(result.cell_id);
+    if (!cell || last?.request_id !== result.request_id) {
       return;
     }
     if (this._pageWrites && result.started !== null) {
@@ -351,7 +348,8 @@ export class NotebookView {
       .then(client => client.result(result.request_id, 'all'))
       .then(({ outputs }) => normalizeServerOutputs(outputs ?? []))
       .catch(() => null);
-    const latest = this._queue.lastRun(result.cell_id) === result;
+    const last = this._queue.lastRun(result.cell_id);
+    const latest = last?.request_id === result.request_id;
     const active = this._queue.cells().get(result.cell_id)?.active;
     if (!outputs || cell.isDisposed || !latest || active) {
       return;
@@ -409,10 +407,6 @@ export class NotebookView {
 
   private _timer: ReturnType<typeof setTimeout> | undefined;
   private _watched = new WeakSet<CodeCell>();
-  private _digests = new WeakMap<
-    CodeCell,
-    { source: string; digest: string }
-  >();
   private _prompts = new Map<string, IPrompt>();
   private _followed = new Set<string>();
   /** Requests whose outputs were in the notebook at some time. */
@@ -429,7 +423,8 @@ export class NotebookView {
 /** What the queue says of a cell, in a few words. */
 export function statusOf(
   cell: CodeCell,
-  state: ICellInQueue | undefined
+  state: ICellInQueue | undefined,
+  edit: EditState | null = null
 ): string {
   if (!state) {
     return '';
@@ -441,7 +436,8 @@ export function statusOf(
     return state.sending === 'sending' ? 'Sending…' : 'Not confirmed';
   }
   if (state.queued > 0) {
-    return state.queued > 1 ? `Queued (${state.queued})` : 'Queued';
+    const queued = state.queued > 1 ? `Queued (${state.queued})` : 'Queued';
+    return edit ? `${queued}, ${EDIT_STATES[edit]}` : queued;
   }
   // Its prompt says it, unless the page did not hear of it.
   return state.active && cell.model.executionState !== 'running'

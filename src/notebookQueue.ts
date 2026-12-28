@@ -13,9 +13,12 @@ import { ISignal, Signal } from '@lumino/signaling';
 import {
   IAccepted,
   ICellToRun,
+  IEditedCell,
+  IExpired,
   IQueue,
   IRequest,
   IResult,
+  ISeenCell,
   isLostAnswer,
   MAX_BATCH,
   QueueClient,
@@ -38,6 +41,10 @@ const RESTART = 30_000;
 const MAX_NAMED = 50;
 /** How often the result of a request that is gone is asked for. */
 const MAX_MISSES = 10;
+/** How often a change is made anew when the queue changed meanwhile. */
+const MAX_CHANGES = 5;
+/** Milliseconds after an end before looking at how its result was kept. */
+const REVIEW = 2500;
 
 /** Why a cell was not queued, or is not known to be. */
 export type Refusal =
@@ -74,6 +81,16 @@ export interface IRefused {
   cells: string[];
 }
 
+/** How a change of what waits was answered. */
+export type ChangeOutcome =
+  /** Done; to the requests named, which may be none. */
+  | { requests: string[] }
+  | {
+      /** `started`: it does not wait any more. `changed`: others change it too. */
+      reason: Refusal | 'started' | 'changed';
+      error?: RequestError;
+    };
+
 /** What the queue holds of a cell. */
 export interface ICellInQueue {
   /** Not known to be accepted: not sent yet, or no answer came. */
@@ -83,14 +100,33 @@ export interface ICellInQueue {
 }
 
 interface IOperation {
-  cells: ICellToRun[];
   gesture: IGesture;
-  /** Cells the server accepted, from the first. */
-  accepted: number;
   unconfirmed: boolean;
   discarded: boolean;
+}
+
+interface IBatch extends IOperation {
+  cells: ICellToRun[];
+  /** Cells the server accepted, from the first. */
+  accepted: number;
   outcomes: PromiseDelegate<Outcome>[];
   onAccepted: (index: number) => void;
+}
+
+/** Sends a change; `null` when there is nothing to change. */
+type Send =
+  | ((
+      client: QueueClient,
+      kernelId: string,
+      generation: string,
+      operationId: string
+    ) => Promise<string[]>)
+  | null;
+
+interface IChange extends IOperation {
+  /** What to send, for the queue as it is when its turn comes. */
+  prepare: (queue: IQueue) => Send;
+  done: PromiseDelegate<ChangeOutcome>;
 }
 
 interface ITracked {
@@ -101,7 +137,12 @@ interface ITracked {
   outcome?: PromiseDelegate<Outcome>;
 }
 
-type Sent = { accepted: IAccepted } | { reason: Refusal; error?: RequestError };
+interface INotSent {
+  reason: Refusal;
+  error?: RequestError;
+}
+
+type Sent = { accepted: IAccepted } | INotSent;
 
 /**
  * The run queue of a notebook, followed from a page.
@@ -140,6 +181,11 @@ export class NotebookQueue implements IDisposable {
     return this._refused;
   }
 
+  /** Emitted with the ids of cells right before they are queued again. */
+  get submitting(): ISignal<this, string[]> {
+    return this._submitting;
+  }
+
   /** The queue as last read; null while there is no kernel, or no answer. */
   get queue(): IQueue | null {
     return this._queue;
@@ -165,15 +211,39 @@ export class NotebookQueue implements IDisposable {
 
   /** The number of cells that are not known to be accepted. */
   get unsent(): number {
-    return this._operations.reduce(
+    return this._batches.reduce(
       (sum, { cells, accepted }) => sum + cells.length - accepted,
       0
     );
   }
 
+  /** The number of changes that are not known to be made. */
+  get changing(): number {
+    return this._operations.length - this._batches.length;
+  }
+
+  /** The cells that are not known to be accepted, in order. */
+  get sending(): ICellToRun[] {
+    return this._batches.flatMap(batch => batch.cells.slice(batch.accepted));
+  }
+
+  private get _batches(): IBatch[] {
+    return this._operations.filter((o): o is IBatch => 'cells' in o);
+  }
+
   /** The last execution of a cell that ended, whichever page asked for it. */
   lastRun(cellId: string): IResult | undefined {
     return this._lastRuns.get(cellId);
+  }
+
+  /** The last execution of every cell. */
+  get lastRuns(): IResult[] {
+    return [...this._lastRuns.values()];
+  }
+
+  /** The executions whose result the server does not keep any more. */
+  get expired(): IExpired[] {
+    return this._expired;
   }
 
   /** The cells that wait, run, or are being sent. */
@@ -194,7 +264,7 @@ export class NotebookQueue implements IDisposable {
         cell(request.cell_id).active = request;
       }
     }
-    for (const operation of this._operations) {
+    for (const operation of this._batches) {
       for (const { cell_id } of operation.cells.slice(operation.accepted)) {
         const state = cell(cell_id);
         if (state.sending !== 'unconfirmed') {
@@ -224,8 +294,9 @@ export class NotebookQueue implements IDisposable {
     gesture: IGesture,
     onAccepted: (index: number) => void = () => undefined
   ): Promise<Outcome>[] {
+    this._submitting.emit(cells.map(cell => cell.cell_id));
     const outcomes = cells.map(() => new PromiseDelegate<Outcome>());
-    this._operations.push({
+    const batch: IBatch = {
       cells,
       gesture,
       accepted: 0,
@@ -233,10 +304,67 @@ export class NotebookQueue implements IDisposable {
       discarded: false,
       outcomes,
       onAccepted
-    });
+    };
+    this._operations.push(batch);
     this._changed.emit();
     void this._drain();
     return outcomes.map(outcome => outcome.promise);
+  }
+
+  /** Take out every cell that waits. The one that runs goes on. */
+  stopAfterCurrent(): Promise<ChangeOutcome> {
+    return this._change(
+      () => (client, kernelId, generation, operationId) =>
+        client.stopAfterCurrent(kernelId, generation, operationId)
+    );
+  }
+
+  /** Take out one request, if it still waits. */
+  remove(requestId: string): Promise<ChangeOutcome> {
+    return this._change(() => async (client, kernelId, generation) => {
+      await client.remove(kernelId, generation, requestId);
+      return [requestId];
+    });
+  }
+
+  /** Take out what waits of some cells. */
+  removeCells(cellIds: string[]): Promise<ChangeOutcome> {
+    return this._change(queue => {
+      const cells = cellIds
+        .map(id => seenCell(queue, id))
+        .filter(cell => cell.requests.length > 0);
+      return cells.length === 0
+        ? null
+        : (client, kernelId, generation, operationId) =>
+            client.removeCells(kernelId, generation, operationId, cells);
+    });
+  }
+
+  /**
+   * Change the code of cells that wait.
+   *
+   * @param edits What to change, asked when it is sent: the queue may have
+   *   changed since, and so may the cells
+   */
+  edit(edits: (queue: IQueue) => IEditedCell[]): Promise<ChangeOutcome> {
+    return this._change(queue => {
+      const cells = edits(queue);
+      return cells.length === 0
+        ? null
+        : (client, kernelId, generation, operationId) =>
+            client.edit(kernelId, generation, operationId, cells);
+    });
+  }
+
+  /** Look again at how the results are kept. */
+  async review(): Promise<void> {
+    const { results, expired } = await (await this.client()).latest();
+    if (this._disposed) {
+      return;
+    }
+    results.forEach(result => this._keep(result));
+    this._expired = expired ?? [];
+    this._changed.emit();
   }
 
   /** Give up on everything that is not known to be accepted. */
@@ -306,9 +434,14 @@ export class NotebookQueue implements IDisposable {
     }
     this._disposed = true;
     clearTimeout(this._timer);
+    clearTimeout(this._reviewTimer);
     this._wake();
-    for (const { outcomes, accepted } of this._operations.splice(0)) {
-      for (const outcome of outcomes.slice(accepted)) {
+    for (const operation of this._operations.splice(0)) {
+      if ('prepare' in operation) {
+        operation.done.resolve({ reason: 'closed' });
+        continue;
+      }
+      for (const outcome of operation.outcomes.slice(operation.accepted)) {
         outcome.resolve({ kind: 'refused', reason: 'closed' });
       }
     }
@@ -321,6 +454,21 @@ export class NotebookQueue implements IDisposable {
 
   // -- sending
 
+  private _change(prepare: IChange['prepare']): Promise<ChangeOutcome> {
+    const done = new PromiseDelegate<ChangeOutcome>();
+    const change: IChange = {
+      gesture: this.gesture(),
+      unconfirmed: false,
+      discarded: false,
+      prepare,
+      done
+    };
+    this._operations.push(change);
+    this._changed.emit();
+    void this._drain();
+    return done.promise;
+  }
+
   private async _drain(): Promise<void> {
     if (this._draining) {
       return;
@@ -329,9 +477,14 @@ export class NotebookQueue implements IDisposable {
     while (this._operations.length > 0) {
       const operation = this._operations[0];
       const release = await this._submissions.acquire(this.kernelId ?? '');
-      let sent: { reason: Refusal; error?: RequestError } | null;
+      let sent: INotSent | null = null;
+      let changed: ChangeOutcome = { reason: 'unconfirmed' };
       try {
-        sent = await this._send(operation);
+        if ('prepare' in operation) {
+          changed = await this._sendChange(operation);
+        } else {
+          sent = await this._send(operation);
+        }
       } catch (error) {
         // Not expected; what was sent is accounted for before it can happen.
         console.error('[jupyterlab-run-queue] Failed to queue cells.', error);
@@ -344,13 +497,16 @@ export class NotebookQueue implements IDisposable {
       }
       this._operations.shift();
       this._setTroubled(false);
-      if (sent) {
+      if ('prepare' in operation) {
+        operation.done.resolve(changed);
+      } else if (sent) {
         this._refuse(operation, sent.reason, sent.error);
         if (['error', 'limit'].includes(sent.reason)) {
-          // They were asked for to run after it.
-          for (const behind of this._operations.splice(0)) {
-            this._refuse(behind, 'behind');
-          }
+          // They were asked for to run after it. Changes of what waits, such
+          // as a stop, are made all the same.
+          const behind = this._batches;
+          this._operations = this._operations.filter(o => 'prepare' in o);
+          behind.forEach(batch => this._refuse(batch, 'behind'));
         }
       }
       this._changed.emit();
@@ -360,7 +516,7 @@ export class NotebookQueue implements IDisposable {
   }
 
   private _refuse(
-    operation: IOperation,
+    operation: IBatch,
     reason: Refusal,
     error?: RequestError
   ): void {
@@ -391,10 +547,8 @@ export class NotebookQueue implements IDisposable {
       : null;
   }
 
-  /** @returns Why cells were refused, null if they were all accepted */
-  private async _send(
-    operation: IOperation
-  ): Promise<{ reason: Refusal; error?: RequestError } | null> {
+  /** Read the queue for an operation whose turn has come. */
+  private async _ready(operation: IOperation): Promise<IQueue | INotSent> {
     const known = operation.gesture.generation;
     let queue: IQueue;
     for (let delay = RETRY; ; delay = Math.min(delay * 2, MAX_RETRY)) {
@@ -428,6 +582,76 @@ export class NotebookQueue implements IDisposable {
       // Another page restarted it, and whether that was before the user asked
       // is not known. When this page did, it was.
       return { reason: 'restarted' };
+    }
+    return queue;
+  }
+
+  /** Make a change until its fate is known. */
+  private async _sendChange(operation: IChange): Promise<ChangeOutcome> {
+    for (let attempt = 0; attempt < MAX_CHANGES; attempt++) {
+      const queue = await this._ready(operation);
+      if ('reason' in queue) {
+        return queue;
+      }
+      const send = operation.prepare(queue);
+      if (!send) {
+        return { requests: [] };
+      }
+      const kernelId = this.kernelId!;
+      const operationId = `${queue.epoch}.${UUID.uuid4()}`;
+      const client = await this.client();
+      for (let delay = RETRY; ; delay = Math.min(delay * 2, MAX_RETRY)) {
+        try {
+          return {
+            requests: await send(
+              client,
+              kernelId,
+              queue.generation,
+              operationId
+            )
+          };
+        } catch (reason) {
+          if (isLostAnswer(reason)) {
+            // With the same id it is made once.
+            operation.unconfirmed = true;
+            this._setTroubled(true);
+            this._changed.emit();
+          } else {
+            const error = reason as RequestError;
+            if (error.reason === 'queue_changed') {
+              // Nothing was changed: another page, or the kernel, was first.
+              operation.unconfirmed = false;
+              break;
+            }
+            if (['not_queued', 'unknown_request'].includes(error.reason)) {
+              return { reason: 'started' };
+            }
+            if (operation.unconfirmed) {
+              return { reason: 'unconfirmed', error };
+            }
+            if (error.reason === 'epoch_expired') {
+              break;
+            }
+            return error.reason === 'generation_mismatch'
+              ? { reason: 'restarted' }
+              : { reason: error.status === 429 ? 'limit' : 'error', error };
+          }
+        }
+        await this._pause(delay);
+        const gone = this._gone(operation);
+        if (gone) {
+          return { reason: 'unconfirmed' };
+        }
+      }
+    }
+    return { reason: 'changed' };
+  }
+
+  /** @returns Why cells were refused, null if they were all accepted */
+  private async _send(operation: IBatch): Promise<INotSent | null> {
+    const queue = await this._ready(operation);
+    if ('reason' in queue) {
+      return queue;
     }
     const kernelId = this.kernelId!;
     while (operation.accepted < operation.cells.length) {
@@ -700,6 +924,11 @@ export class NotebookQueue implements IDisposable {
           if (result) {
             this._keep(result);
             this._ended.emit(result);
+            // It is written to the disk after it ends.
+            clearTimeout(this._reviewTimer);
+            this._reviewTimer = setTimeout(() => {
+              void this.review().catch(() => undefined);
+            }, REVIEW);
           }
           tracked.outcome?.resolve(
             result
@@ -745,10 +974,8 @@ export class NotebookQueue implements IDisposable {
     let next = IDLE;
     try {
       if (!this._loaded) {
-        const results = await (await this.client()).results({ latest: '1' });
+        await this.review();
         this._loaded = true;
-        results.forEach(result => this._keep(result));
-        this._changed.emit();
       }
       if (this.kernelId) {
         await this._read();
@@ -761,6 +988,8 @@ export class NotebookQueue implements IDisposable {
         const length = this._queue?.requests.length ?? 0;
         next = Math.max(this._delay, Math.min(length * PER_REQUEST, SLOW));
         this._delay = Math.min(this._delay * 1.5, SLOW);
+      } else if (this._queue?.other_execution_active) {
+        next = SLOW;
       }
     } catch (error) {
       this._failures += 1;
@@ -780,10 +1009,11 @@ export class NotebookQueue implements IDisposable {
   private _changed = new Signal<this, void>(this);
   private _ended = new Signal<this, IResult>(this);
   private _refused = new Signal<this, IRefused>(this);
+  private _submitting = new Signal<this, string[]>(this);
   private _disposed = false;
   private _client: QueueClient | null = null;
 
-  private _operations: IOperation[] = [];
+  private _operations: (IBatch | IChange)[] = [];
   private _draining = false;
   private _troubled = false;
   private _sleepers: (() => void)[] = [];
@@ -796,6 +1026,8 @@ export class NotebookQueue implements IDisposable {
   private _tracked = new Map<string, ITracked>();
   private _collecting = false;
   private _lastRuns = new Map<string, IResult>();
+  private _expired: IExpired[] = [];
+  private _reviewTimer: ReturnType<typeof setTimeout> | undefined;
 
   private _timer: ReturnType<typeof setTimeout> | undefined;
   private _delay = FAST;
@@ -803,4 +1035,14 @@ export class NotebookQueue implements IDisposable {
   private _polling = false;
   private _again = false;
   private _loaded = false;
+}
+
+/** What waits of a cell. */
+export function seenCell(queue: IQueue, cellId: string): ISeenCell {
+  return {
+    cell_id: cellId,
+    requests: queue.requests
+      .filter(r => r.cell_id === cellId && r.state === 'queued')
+      .map(({ request_id, version }) => ({ request_id, version }))
+  };
 }

@@ -7,16 +7,18 @@
 import { Notification } from '@jupyterlab/apputils';
 import { ISignal, Signal } from '@lumino/signaling';
 import { Widget } from '@lumino/widgets';
-import type { IRefused, NotebookQueue } from './notebookQueue';
+import type { ChangeOutcome, IRefused, NotebookQueue } from './notebookQueue';
 
 /** Milliseconds without the server before the user is told. */
 const PATIENCE = 3000;
 
 /** What the server has of a notebook, in one line of the status bar. */
 export class QueueStatus extends Widget {
-  constructor() {
-    super();
+  constructor(open: () => void = () => undefined) {
+    super({ node: document.createElement('button') });
+    (this.node as HTMLButtonElement).type = 'button';
     this.addClass('jp-RunQueue-statusItem');
+    this.node.addEventListener('click', open);
   }
 
   get activeChanged(): ISignal<this, void> {
@@ -57,13 +59,16 @@ export function describeQueue(queue: NotebookQueue | null): {
   if (!queue || queue.isDisposed) {
     return { text: '', title: '' };
   }
-  const { unsent, troubled } = queue;
+  const { unsent, changing, troubled } = queue;
   const requests = queue.queue?.requests ?? [];
   const queued = requests.filter(({ state }) => state === 'queued').length;
   const running = requests.find(({ state }) => state !== 'queued');
   const parts: string[] = [];
   if (unsent) {
     parts.push(`${unsent} ${troubled ? 'not confirmed' : 'being sent'}`);
+  }
+  if (changing && troubled) {
+    parts.push('a change not confirmed');
   }
   if (running) {
     parts.push(
@@ -78,11 +83,12 @@ export function describeQueue(queue: NotebookQueue | null): {
   }
   return {
     text: parts.length > 0 ? `Run Queue: ${parts.join(', ')}` : '',
-    title: unsent
-      ? 'Keep this page open: the server does not have every cell yet.'
-      : requests.length > 0
-        ? 'The server has these cells. They run even if this page is closed.'
-        : ''
+    title:
+      unsent || changing
+        ? 'Keep this page open: the server does not have every change yet.'
+        : requests.length > 0
+          ? 'The server has these cells. They run even if this page is closed.'
+          : ''
   };
 }
 
@@ -103,14 +109,17 @@ export class QueueNotifier {
       this._timer = setTimeout(() => {
         this._timer = undefined;
         this._shown = Notification.warning(
-          `${cells(this._queue.unsent)} not confirmed by the server. ` +
-            'They are sent again, once each, until it answers.',
+          this._queue.unsent > 0
+            ? `${cells(this._queue.unsent)} not confirmed by the server. ` +
+                'They are sent again, once each, until it answers.'
+            : 'A change of the queue is not confirmed by the server. ' +
+                'It is sent again, and made once, until it answers.',
           {
             autoClose: false,
             actions: [
               {
                 label: 'Give up',
-                caption: 'Do not send them any more',
+                caption: 'Do not send it any more',
                 callback: () => this._queue.discardUnsent()
               }
             ]
@@ -175,5 +184,76 @@ export function describeRefusal(
       } queued. Look at the outputs before running again.`;
     default:
       return '';
+  }
+}
+
+/** A change of what waits, by who asked for it. */
+export type Change =
+  /** Stop after the current cell. */
+  | 'stop'
+  /** Taken out by the user. */
+  | 'remove'
+  /** Taken out because its cell was deleted, split, merged or converted. */
+  | 'delete'
+  /** Given the code of its cell. */
+  | 'edit';
+
+/** What to tell of a change of the queue; nothing when it shows already. */
+export function describeChange(
+  change: Change,
+  outcome: ChangeOutcome,
+  now: Date = new Date()
+): { text: string; done: boolean } {
+  if ('requests' in outcome) {
+    const { length } = outcome.requests;
+    const waiting =
+      length === 1 ? '1 waiting cell was' : `${length} waiting cells were`;
+    if (change === 'edit' || (change === 'delete' && length === 0)) {
+      return { text: '', done: true };
+    }
+    if (length === 0) {
+      return { text: 'No cell was waiting.', done: true };
+    }
+    const text = {
+      stop: `${waiting} taken out of the queue. A cell that runs goes on.`,
+      remove: `${waiting} taken out of the queue.`,
+      delete: `${waiting} taken out of the queue: the cell was deleted, split, merged or converted.`
+    }[change];
+    return { text, done: true };
+  }
+  const { reason, error } = outcome;
+  const failed =
+    change === 'edit'
+      ? 'Waiting cells were not given their new code'
+      : 'The cells were not taken out of the queue';
+  const why = ((): string => {
+    switch (reason) {
+      case 'started':
+        return 'The cell does not wait any more: it runs, or ran. To stop it, interrupt the kernel.';
+      case 'changed':
+        return `${failed}: another page changes the queue too. Try again.`;
+      case 'unconfirmed':
+        return 'It is not known whether the queue was changed. Look at the list of the Run Queue.';
+      case 'limit':
+        return `${failed}: the server has no room for it. Try again after ${new Date(
+          now.getTime() + (error?.retryAfter ?? 5) * 1000
+        ).toLocaleTimeString()}.`;
+      case 'error':
+        return `${failed}. ${error?.message ?? ''}`.trim();
+      default:
+        // The kernel and what waited for it are gone, or the user gave up.
+        return '';
+    }
+  })();
+  return { text: why, done: false };
+}
+
+/** Tell the user what became of a change of the queue. */
+export function tellChange(change: Change, outcome: ChangeOutcome): void {
+  const { text, done } = describeChange(change, outcome);
+  if (text) {
+    Notification.emit(text, done ? 'info' : 'warning', {
+      autoClose: done ? 4000 : false
+    });
   }
 }

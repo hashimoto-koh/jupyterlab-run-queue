@@ -5,7 +5,7 @@
  */
 
 import type { IRefused, NotebookQueue } from '../notebookQueue';
-import { describeQueue, describeRefusal } from '../queueStatus';
+import { describeChange, describeQueue, describeRefusal } from '../queueStatus';
 import { QueueClient, RequestError } from '../requestServer';
 import { FakeServer } from './fakeServer';
 
@@ -15,6 +15,7 @@ const queue = (states: string[], other = false, more: object = {}) =>
   ({
     isDisposed: false,
     unsent: 0,
+    changing: 0,
     troubled: false,
     queue: {
       other_execution_active: other,
@@ -31,7 +32,11 @@ describe('the line of the status bar', () => {
     [queue(['queued'], true), '1 queued, the kernel runs another notebook'],
     [queue([], true), 'the kernel runs another notebook'],
     [queue(['running'], false, { unsent: 3 }), '3 being sent, 1 running'],
-    [queue([], false, { unsent: 3, troubled: true }), '3 not confirmed']
+    [queue([], false, { unsent: 3, troubled: true }), '3 not confirmed'],
+    [
+      queue(['running'], false, { changing: 1, troubled: true }),
+      'a change not confirmed, 1 running'
+    ]
   ])('%#', (shown, text) => {
     expect(describeQueue(shown).text).toBe(text && `Run Queue: ${text}`);
   });
@@ -71,6 +76,38 @@ describe('what a refusal says', () => {
   it('nothing to a user who gave up or closed the notebook', () => {
     expect(describeRefusal(refused('discarded'))).toBe('');
     expect(describeRefusal(refused('closed'))).toBe('');
+  });
+});
+
+describe('what a change of the queue says', () => {
+  it.each([
+    ['stop', ['1', '2'], /^2 waiting cells were taken out.*goes on\.$/],
+    ['remove', ['1'], /^1 waiting cell was taken out of the queue\.$/],
+    ['delete', ['1'], /deleted, split, merged or converted/],
+    ['stop', [], /^No cell was waiting\.$/],
+    ['delete', [], /^$/],
+    ['edit', ['1'], /^$/]
+  ] as const)('%s of %j', (change, requests, text) => {
+    const outcome = { requests: [...requests] };
+    expect(describeChange(change, outcome)).toEqual({
+      text: expect.stringMatching(text),
+      done: true
+    });
+  });
+
+  it.each([
+    ['remove', 'started', /runs, or ran.*interrupt the kernel/],
+    ['edit', 'changed', /new code: another page/],
+    ['stop', 'unconfirmed', /not known/],
+    ['edit', 'limit', /no room.*Try again after/],
+    ['stop', 'error', /^The cells were not taken out of the queue\.$/],
+    ['delete', 'restarted', /^$/],
+    ['edit', 'closed', /^$/]
+  ] as const)('%s that is %s', (change, reason, text) => {
+    expect(describeChange(change, { reason })).toEqual({
+      text: expect.stringMatching(text),
+      done: false
+    });
   });
 });
 
