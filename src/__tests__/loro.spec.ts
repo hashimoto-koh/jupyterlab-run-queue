@@ -4,6 +4,7 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
+import { addUndoEvents } from '../loro/undoEvents';
 import { LoroNotebookProvider } from '@datalayer/loro-sync/jupyter';
 import { isLoroCell, LoroNotebook } from '@datalayer/nbmodel/jupyter';
 import { NotebookModel as LoroModel } from '@datalayer/nbmodel';
@@ -656,5 +657,35 @@ describe('the Loro notebook plugin', () => {
     ]);
     panel.disposed.emit();
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe('the undo of a cell operation', () => {
+  it('tells JupyterLab the step that is undone', () => {
+    const notebook = new LoroNotebook();
+    addUndoEvents(notebook);
+    addUndoEvents(notebook);
+    notebook.insertCell(0, { id: 'A', cell_type: 'code', source: 'a' });
+    notebook.clearUndoHistory();
+    const manager = notebook.undoManager as any;
+    const popped: any[] = [];
+    const listener = ({ stackItem, type }: any) =>
+      popped.push([type, stackItem.meta.get('what')]);
+    manager.on('stack-item-popped', listener);
+    expect(manager.undo()).toBe(false);
+
+    notebook.deleteCell(0);
+    manager.undoStack[0].meta.set('what', 'deleted');
+    notebook.undo();
+    expect(notebook.cells.map(cell => cell.getId())).toEqual(['A']);
+    notebook.redo();
+    expect(notebook.cells).toHaveLength(0);
+    manager.off('stack-item-popped', listener);
+    notebook.undo();
+    expect(popped).toEqual([
+      ['undo', 'deleted'],
+      ['redo', undefined]
+    ]);
+    notebook.dispose();
   });
 });

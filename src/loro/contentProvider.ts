@@ -18,6 +18,7 @@ import type {
   User
 } from '@jupyterlab/services';
 import { ISignal, Signal } from '@lumino/signaling';
+import { addUndoEvents } from './undoEvents';
 
 /** The id the notebook widget factory names this provider by. */
 export const LORO_CONTENT_PROVIDER_ID = 'loro';
@@ -162,6 +163,7 @@ export class LoroContentProvider implements IContentProvider {
     const { serverSettings, identity, makeRequest, join, onClosed } =
       this._options;
     const notebook = new LoroNotebook();
+    addUndoEvents(notebook);
     const open: IOpenNotebook = {
       path,
       notebook,
