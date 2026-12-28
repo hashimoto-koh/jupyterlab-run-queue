@@ -84,6 +84,33 @@ test.describe('a notebook that is not shared', () => {
     await expect(third.note(1)).toHaveCount(0);
     await third.close();
   });
+
+  test('has its queue in the panel, and sends its edits', async ({
+    browser,
+    notebook
+  }) => {
+    await notebook.create({ A: gate('A'), B: mark('B'), C: old(mark('C')) });
+    const device = await Device.open(browser, notebook);
+    await device.runAll();
+    await expect.poll(() => notebook.ran(), POLL).toBe('A');
+    await device.openPanel();
+    await expect(device.rows).toHaveCount(3);
+    await device.edit(1);
+    await device.page.keyboard.type("\nprint('more')");
+    await expect(device.rows.nth(1)).toHaveText(/Cell 2 · queued(?!,)/);
+    await device.panel.getByRole('button', { name: /^Remove Cell 3/ }).click();
+    await expect(device.rows).toHaveCount(2);
+    await device.select(1);
+    await device.command('notebook:move-cell-up');
+    await expect(device.rows.nth(1)).toContainText('Cell 1 · queued');
+    await notebook.release();
+    await expect.poll(() => notebook.ran(), POLL).toBe('AB');
+    await expect(device.output(0)).toHaveText(/^\s*out-B\s+more\s*$/);
+    await expect(device.note(0)).toHaveCount(0);
+    await expect(device.output(2)).toContainText('and more');
+    await expect(device.rows).toHaveCount(0);
+    await device.close();
+  });
 });
 
 test.describe('a shared notebook', () => {

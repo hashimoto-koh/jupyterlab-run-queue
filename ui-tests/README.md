@@ -50,6 +50,12 @@ cd ./ui-tests
 jlpm playwright test
 ```
 
+The server asks for no login. To have each page log in, with a token or a password:
+
+```sh
+JUPYTER_UI_TEST_AUTH=password jlpm playwright test panel
+```
+
 Test results will be shown in the terminal. In case of any test failures, the test report
 will be opened in your browser at the end of the tests execution; see
 [Playwright documentation](https://playwright.dev/docs/test-reporters#html-reporter)

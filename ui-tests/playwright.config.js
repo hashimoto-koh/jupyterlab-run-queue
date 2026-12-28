@@ -14,6 +14,10 @@ module.exports = {
   use: {
     ...baseConfig.use,
     baseURL,
+    // For the requests of the tests; the pages log in.
+    extraHTTPHeaders: process.env.JUPYTER_UI_TEST_AUTH
+      ? { Authorization: 'token ui-test-token' }
+      : {},
     // They would keep the code and the outputs of the notebooks.
     trace: 'off',
     video: 'off',

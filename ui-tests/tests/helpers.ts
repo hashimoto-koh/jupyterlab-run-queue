@@ -6,6 +6,9 @@ import {
   Page
 } from '@playwright/test';
 
+/** How the pages log in: `token`, `password`, or not at all. */
+const AUTH = process.env.JUPYTER_UI_TEST_AUTH;
+
 /** A cell that leaves a mark in a file, and prints its name. */
 export const mark = (name: string): string =>
   `with open('ran', 'a') as f: _ = f.write('${name}')\nprint('out-${name}')`;
@@ -22,10 +25,15 @@ export const gate = (name: string): string =>
  * What ran is read from the file the cells write, not from what a page shows.
  */
 export class TestNotebook {
-  readonly folder = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-  readonly path = `${this.folder}/test.ipynb`;
+  readonly path: string;
 
-  constructor(private readonly request: APIRequestContext) {}
+  constructor(
+    private readonly request: APIRequestContext,
+    readonly folder = `t-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+    name = 'test.ipynb'
+  ) {
+    this.path = `${folder}/${name}`;
+  }
 
   /** Cells by their id: their code, and more of them if needed. */
   async create(cells: Record<string, string | object>): Promise<void> {
@@ -58,6 +66,23 @@ export class TestNotebook {
       format: 'text',
       content: 'go'
     });
+  }
+
+  /** Another notebook in the same folder, on the same kernel. */
+  async another(cells: Record<string, string | object>): Promise<TestNotebook> {
+    const other = new TestNotebook(this.request, this.folder, 'other.ipynb');
+    await other.create(cells);
+    const { kernel } = await this.session();
+    const response = await this.request.post('/api/sessions', {
+      data: {
+        path: other.path,
+        name: 'other.ipynb',
+        type: 'notebook',
+        kernel: { id: kernel.id }
+      }
+    });
+    expect(response.ok()).toBe(true);
+    return other;
   }
 
   /** The marks, in the order the cells ran. */
@@ -116,7 +141,8 @@ export class Device {
     notebook: TestNotebook,
     before?: (page: Page) => Promise<void>
   ): Promise<Device> {
-    const context = await browser.newContext();
+    // Nothing in common with the other devices: neither cookies nor headers.
+    const context = await browser.newContext({ extraHTTPHeaders: {} });
     const page = await context.newPage();
     const device = new Device(context, page);
     await page.routeWebSocket(/\/api\//, socket => {
@@ -128,8 +154,23 @@ export class Device {
       socket.connectToServer();
     });
     await before?.(page);
+    let query = '';
+    if (AUTH) {
+      expect((await page.request.get('/api/contents')).status()).toBe(403);
+    }
+    if (AUTH === 'token') {
+      query = '?token=ui-test-token';
+    } else if (AUTH === 'password') {
+      await page.goto('/login');
+      await page
+        .locator('input[type=password]')
+        .first()
+        .fill('ui-test-password');
+      await page.keyboard.press('Enter');
+      await page.waitForURL(url => !url.pathname.startsWith('/login'));
+    }
     await page.goto(
-      `/lab/workspaces/${notebook.folder}-${Date.now()}/tree/${notebook.path}`
+      `/lab/workspaces/${notebook.folder}-${Date.now()}/tree/${notebook.path}${query}`
     );
     await page.locator('.jp-Notebook .jp-CodeCell').first().waitFor();
     await page.waitForFunction(() => {
@@ -200,6 +241,27 @@ export class Device {
 
   prompt(index: number) {
     return this.cell(index).locator('.jp-InputPrompt');
+  }
+
+  /** The panel with the run queue, once it is shown. */
+  get panel() {
+    return this.page.locator('#jp-run-queue-panel');
+  }
+
+  /** The lines of the panel, one for each request. */
+  get rows() {
+    return this.panel.locator('ol > li');
+  }
+
+  async openPanel(): Promise<void> {
+    await this.command('run-queue:show');
+    await expect(this.panel).toBeVisible();
+  }
+
+  /** Put the cursor at the end of a cell, to type there. */
+  async edit(index: number): Promise<void> {
+    await this.cell(index).locator('.cm-content').click();
+    await this.page.keyboard.press('Control+End');
   }
 
   /** The box where an input is typed. */

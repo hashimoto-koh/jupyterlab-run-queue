@@ -364,7 +364,7 @@ test('a result that is not in the notebook can be seen and put there', async ({
   await expect(device.note(0)).toContainText('kept on the server', POLL);
   await device.note(0).getByRole('button').click();
   const dialog = device.page.locator('.jp-Dialog');
-  await expect(dialog).toContainText('too old');
+  await expect(dialog).toContainText('results are kept is over');
   await dialog.locator('.jp-mod-accept').click();
   expired = false;
   await device.note(0).getByRole('button').click();

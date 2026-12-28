@@ -15,6 +15,17 @@ configure_jupyter_server(c)
 c.ServerApp.port = int(os.environ.get("JUPYTER_UI_TEST_PORT", "18888"))
 c.ServerApp.port_retries = 0
 
+# `token` or `password`: the pages log in, and XSRF is checked. The tests
+# themselves reach the server with the token either way.
+AUTH = os.environ.get("JUPYTER_UI_TEST_AUTH")
+if AUTH:
+    c.ServerApp.disable_check_xsrf = False
+    c.IdentityProvider.token = "ui-test-token"  # noqa: S105
+if AUTH == "password":
+    from jupyter_server.auth import passwd
+
+    c.PasswordIdentityProvider.hashed_password = passwd("ui-test-password")
+
 # So that a few images are enough to have the history of a notebook cut.
 c.RunQueueApp.loro_history_limit = 2 * 1024 * 1024
 c.RunQueueApp.loro_history_lag = 1.0
