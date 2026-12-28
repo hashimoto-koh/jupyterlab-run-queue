@@ -66,11 +66,16 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
   /**
    * Constructor
    *
-   * @param options Constructor options; optionally the server settings.
+   * @param options Constructor options; optionally the server settings, and
+   *   whether `jupyterlab-freeze` is there
    */
-  constructor(options: { serverSettings?: ServerConnection.ISettings }) {
+  constructor(options: {
+    serverSettings?: ServerConnection.ISettings;
+    honorsFrozen?: () => boolean;
+  }) {
     this._serverSettings =
       options.serverSettings ?? ServerConnection.makeSettings();
+    this._honorsFrozen = options.honorsFrozen ?? (() => false);
   }
 
   /** The cells asked for from now on belong to another gesture. */
@@ -150,6 +155,13 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
     ) {
       options.onCellExecutionScheduled({ cell });
       clearExecution(options);
+      options.onCellExecuted({ cell, success: true });
+      return true;
+    }
+    if (cell.model.getMetadata('frozen') && this._honorsFrozen()) {
+      // jupyterlab-freeze has `CodeCell.execute` do nothing, which is not
+      // called here. JupyterLab goes on with the next cell then.
+      options.onCellExecutionScheduled({ cell });
       options.onCellExecuted({ cell, success: true });
       return true;
     }
@@ -319,6 +331,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
     await showDialog({ title, body, buttons: [Dialog.okButton()] });
   }
 
+  private _honorsFrozen: () => boolean;
   private _serverSettings: ServerConnection.ISettings;
   private _submissions = new KernelSubmissionQueue();
   private _queues = new WeakMap<INotebookModel, NotebookQueue>();

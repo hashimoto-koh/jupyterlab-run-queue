@@ -198,6 +198,31 @@ describe('NotebookCellServerExecutor.runCell', () => {
     }
   );
 
+  it.each([true, false])(
+    'does not run a frozen cell if jupyterlab-freeze is there: %s',
+    async installed => {
+      const freezing = new NotebookCellServerExecutor({
+        serverSettings: server.settings,
+        honorsFrozen: () => installed
+      });
+      const { options, onCellExecuted, clearExecution } = createRun('1', 'A', {
+        frozen: true
+      });
+
+      const ended = follow([freezing.runCell(options)]);
+      await settle(300);
+      expect(server.submitted()).toHaveLength(installed ? 0 : 1);
+      if (!installed) {
+        server.end('succeeded');
+        await settle(1000);
+      }
+
+      expect(ended).toEqual([true]);
+      expect(clearExecution).not.toHaveBeenCalled();
+      expect(onCellExecuted).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('still submits a cell with code', async () => {
     const { options, onCellExecuted } = createRun('1', 'A', {
       tags: ['raises-exception']

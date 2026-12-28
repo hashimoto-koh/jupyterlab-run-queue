@@ -94,7 +94,9 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
       settingRegistry: ISettingRegistry | null
     ): INotebookCellExecutor => {
       const executor = new NotebookCellServerExecutor({
-        serverSettings: app.serviceManager.serverSettings
+        serverSettings: app.serviceManager.serverSettings,
+        // A frozen cell runs in a JupyterLab that cannot thaw it.
+        honorsFrozen: () => app.hasPlugin('jupyterlab_freeze:plugin')
       });
       app.commands.commandExecuted.connect(() => executor.endGesture());
       // Whether the outputs are recovered over HTTP, now and whenever the
