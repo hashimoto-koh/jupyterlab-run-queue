@@ -15,5 +15,30 @@ configure_jupyter_server(c)
 c.ServerApp.port = int(os.environ.get("JUPYTER_UI_TEST_PORT", "18888"))
 c.ServerApp.port_retries = 0
 
+# So that a few images are enough to have the history of a notebook cut.
+c.RunQueueApp.loro_history_limit = 2 * 1024 * 1024
+c.RunQueueApp.loro_history_lag = 1.0
+
+
+def _tell_the_cuts():
+    """Write in a file, for the tests to read, that a history was cut."""
+    from pathlib import Path
+
+    from jupyterlab_run_queue.loro_history import RoomHistory
+
+    cut = RoomHistory.cut
+
+    async def cut_and_tell(self, room):
+        done = await cut(self, room)
+        if done:
+            with open(Path(c.ServerApp.root_dir) / "history-cuts", "a") as file:
+                file.write(f"{room.id}\n")
+        return done
+
+    RoomHistory.cut = cut_and_tell
+
+
+_tell_the_cuts()
+
 # Uncomment to set server log level to debug level
 # c.ServerApp.log_level = "DEBUG"

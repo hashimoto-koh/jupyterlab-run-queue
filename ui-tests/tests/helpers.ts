@@ -27,7 +27,8 @@ export class TestNotebook {
 
   constructor(private readonly request: APIRequestContext) {}
 
-  async create(cells: Record<string, string>): Promise<void> {
+  /** Cells by their id: their code, and more of them if needed. */
+  async create(cells: Record<string, string | object>): Promise<void> {
     await this.put(this.folder, { type: 'directory' });
     await this.put(this.path, {
       type: 'notebook',
@@ -38,13 +39,13 @@ export class TestNotebook {
         metadata: {
           kernelspec: { name: 'python3', display_name: 'Python 3 (ipykernel)' }
         },
-        cells: Object.entries(cells).map(([id, source]) => ({
+        cells: Object.entries(cells).map(([id, cell]) => ({
           id,
-          source,
           cell_type: 'code',
           metadata: {},
           outputs: [],
-          execution_count: null
+          execution_count: null,
+          ...(typeof cell === 'string' ? { source: cell } : cell)
         }))
       }
     });
@@ -76,13 +77,19 @@ export class TestNotebook {
     );
   }
 
+  /** Its session on the server, undefined without a kernel. */
+  async session(): Promise<any> {
+    const sessions = await (await this.request.get('/api/sessions')).json();
+    return sessions.find((session: any) =>
+      session.path.startsWith(`${this.folder}/`)
+    );
+  }
+
   /** Close its kernel. */
   async dispose(): Promise<void> {
-    const sessions = await (await this.request.get('/api/sessions')).json();
-    for (const session of sessions) {
-      if (session.path === this.path) {
-        await this.request.delete(`/api/sessions/${session.id}`);
-      }
+    const session = await this.session();
+    if (session) {
+      await this.request.delete(`/api/sessions/${session.id}`);
     }
   }
 
@@ -94,7 +101,9 @@ export class TestNotebook {
 
 /** A browser of its own: another device, for the server. */
 export class Device {
-  private sockets: { close: () => Promise<void> }[] = [];
+  private sockets: {
+    close: (how?: { code: number; reason?: string }) => Promise<void>;
+  }[] = [];
   private offline = false;
 
   private constructor(
@@ -125,26 +134,86 @@ export class Device {
     await page.locator('.jp-Notebook .jp-CodeCell').first().waitFor();
     await page.waitForFunction(() => {
       const panel = (window as any).jupyterapp?.shell?.currentWidget;
-      return panel?.sessionContext?.session?.kernel?.status === 'idle';
+      const status = panel?.sessionContext?.session?.kernel?.status;
+      // Busy, when it runs what another page asked for.
+      return status === 'idle' || status === 'busy';
     });
     return device;
   }
 
   /** Run every cell, without waiting for them. */
   async runAll(): Promise<void> {
-    await this.page.evaluate(() => {
-      void (window as any).jupyterapp.commands.execute(
-        'notebook:run-all-cells'
-      );
-    });
+    await this.command('notebook:run-all-cells');
   }
 
-  /** The text of the outputs of a cell. */
+  /** Start a command, without waiting for what it does. */
+  async command(id: string): Promise<void> {
+    await this.page.evaluate(command => {
+      void (window as any).jupyterapp.commands.execute(command);
+    }, id);
+  }
+
+  /** Select the cells of a range, ready for the keys of the notebook. */
+  async select(first: number, last = first): Promise<void> {
+    await this.page.evaluate(
+      ([from, to]) => {
+        const notebook = (window as any).jupyterapp.shell.currentWidget.content;
+        notebook.deselectAll();
+        notebook.activeCellIndex = from;
+        if (to !== from) {
+          notebook.extendContiguousSelectionTo(to);
+        }
+        notebook.mode = 'command';
+        notebook.node.focus();
+      },
+      [first, last]
+    );
+  }
+
+  async setSource(index: number, source: string): Promise<void> {
+    await this.page.evaluate(
+      ([i, text]) => {
+        const { content } = (window as any).jupyterapp.shell.currentWidget;
+        content.widgets[i as number].model.sharedModel.setSource(text);
+      },
+      [index, source]
+    );
+  }
+
+  cell(index: number) {
+    return this.page.locator('.jp-Notebook .jp-CodeCell').nth(index);
+  }
+
+  /** The outputs of a cell. */
   output(index: number) {
-    return this.page
-      .locator('.jp-Notebook .jp-CodeCell')
-      .nth(index)
-      .locator('.jp-Cell-outputArea');
+    return this.cell(index).locator('.jp-Cell-outputArea');
+  }
+
+  /** What the run queue says of a cell. */
+  status(index: number) {
+    return this.cell(index).locator('.jp-RunQueue-status');
+  }
+
+  note(index: number) {
+    return this.cell(index).locator('.jp-RunQueue-note');
+  }
+
+  prompt(index: number) {
+    return this.cell(index).locator('.jp-InputPrompt');
+  }
+
+  /** The box where an input is typed. */
+  input(index: number) {
+    return this.cell(index).locator(
+      '.jp-OutputArea-stdin-item:not(.jp-OutputArea-stdin-hiding) input'
+    );
+  }
+
+  /** The server closes every connection with this code. */
+  async closeSockets(code: number, reason: string): Promise<void> {
+    await Promise.all(
+      this.sockets.splice(0).map(s => s.close({ code, reason }))
+    );
   }
 
   /** The network goes: requests fail and the sockets are closed. */

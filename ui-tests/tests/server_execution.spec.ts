@@ -13,6 +13,7 @@ const test = base.extend<{ notebook: TestNotebook }>({
 const CELLS = { A: gate('A'), B: mark('B'), C: mark('C') };
 const OUTPUTS = ['out-A\nend-A\n', 'out-B\n', 'out-C\n'];
 const POLL = { timeout: 20_000 };
+const BATCHES = /\/api\/run-queue\/v1\/kernels\/[^/]+\/batches(\?|$)/;
 
 test('the cells run with no page open, and another device shows them', async ({
   browser,
@@ -72,12 +73,15 @@ test('a lost answer does not run the cell twice', async ({
   notebook
 }) => {
   await notebook.create({ A: mark('A') });
-  let lost = 0;
+  const sent: string[] = [];
   const device = await Device.open(browser, notebook, page =>
-    page.route(/\/api\/kernels\/[^/]+\/execute/, async route => {
-      // The server takes it; the page never knows.
+    page.route(BATCHES, async route => {
+      sent.push(route.request().postDataJSON().batch_id);
+      if (sent.length > 1) {
+        return route.continue();
+      }
+      // The server takes it; the page does not know.
       await route.fetch();
-      lost++;
       await route.abort('connectionreset');
     })
   );
@@ -85,9 +89,10 @@ test('a lost answer does not run the cell twice', async ({
 
   await expect(device.output(0)).toContainText('out-A');
   await expect.poll(() => notebook.saved(), POLL).toEqual(['out-A\n']);
-  // Time for another try, if it made one.
-  await device.page.waitForTimeout(2000);
-  expect(lost).toBe(1);
+  // It is sent again, and the server knows it.
+  await expect.poll(() => sent.length, POLL).toBe(2);
+  expect(sent[1]).toBe(sent[0]);
+  await expect(device.status(0)).toHaveText('');
   expect(await notebook.ran()).toBe('A');
   await device.close();
 });
@@ -100,7 +105,7 @@ test('the outputs do not wait for a slow answer', async ({
   let answer = (): void => undefined;
   const held = new Promise<void>(resolve => (answer = resolve));
   const device = await Device.open(browser, notebook, page =>
-    page.route(/\/api\/kernels\/[^/]+\/execute/, async route => {
+    page.route(BATCHES, async route => {
       const response = await route.fetch();
       await held;
       await route.fulfill({ response });
