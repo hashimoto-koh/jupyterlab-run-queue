@@ -52,6 +52,8 @@ CLEAN_INTERVAL = 600
 #: Seconds a kernel whose process died is waited for: it may be restarted.
 DEAD_KERNEL_TIMEOUT = 30
 
+#: Shown for what was typed into a password field, as JupyterLab does.
+HIDDEN_INPUT = "·" * 8
 RESTARTED = "The kernel was restarted or shut down."
 DIED = "The kernel died."
 MOVED = "The notebook was connected to another kernel."
@@ -109,6 +111,8 @@ class ExecutionStack:
         self.store = store if store is not None else ResultStore(None)
         self.store.on_forget = self._forget
         self.__displays: dict[str, DisplayRegistry] = {}
+        # Kernel id -> writes the input that was given into the running cell.
+        self.__echo: dict[str, t.Callable[[str], None]] = {}
         # Document and cell -> its last execution, whatever the kernel.
         self.__latest: dict[tuple[str, str], str] = {}
         self.__watcher: asyncio.Task | None = None
@@ -384,6 +388,11 @@ class ExecutionStack:
             _stdin_hook(kernel_id, request.request_id, queue.pending_input, msg)
             queue.input_requested(request)
 
+        def echo(text: str) -> None:
+            if "echo" in progress and not request.terminal:
+                progress["echo"](text)
+
+        self.__echo[kernel_id] = echo
         displays = ExecutionDisplays(self.__displays[kernel_id], request)
 
         async def execute() -> dict[str, t.Any]:
@@ -402,6 +411,7 @@ class ExecutionStack:
                     displays=displays,
                 )
             finally:
+                self.__echo.pop(kernel_id, None)
                 displays.finish()
                 request.document_updated = progress.get("document_updated")
                 request.execution_count = progress.get("execution_count")
@@ -601,8 +611,10 @@ class ExecutionStack:
             QueueError: it did not ask for this one, or it was answered already.
         """
         client = self.__kernel_clients.get(kernel_id)
+        queue = self.queue(kernel_id)
+        waiting = queue.pending_input.content
         # Taken before anything is awaited: a second answer finds nothing.
-        self.queue(kernel_id).take_input(document_id, request_id, input_id)
+        queue.take_input(document_id, request_id, input_id)
 
         # only send stdin reply if there *was not* another request
         # or execution finished while we were reading.
@@ -613,6 +625,11 @@ class ExecutionStack:
         if inspect.isawaitable(shell_ready):
             shell_ready = await shell_ready
         if not (stdin_ready or shell_ready):
+            # A page of the older route writes this itself.
+            if request_id is not None and waiting is not None and kernel_id in self.__echo:
+                asked = waiting.input_request
+                shown = HIDDEN_INPUT if asked.password else value
+                self.__echo[kernel_id](f"{asked.prompt} {shown}\n")
             client.input(value)
 
     async def get(self, kernel_id: str, uid: str) -> dict[str, t.Any]:

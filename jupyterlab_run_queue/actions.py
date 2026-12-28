@@ -604,7 +604,6 @@ async def _execute_in_cell(
                     {
                         "requestId": request_id,
                         "kernelId": kernel_id,
-                        "requestUrl": f"/api/kernels/{kernel_id}/requests/{request_id}",
                     },
                 )
             if metadata.get("record_timing", False):
@@ -633,6 +632,13 @@ async def _execute_in_cell(
     if displays is not None:
         displays.start(outputs, cell)
         state.on_clear = displays.clear
+    # What the user typed shows as in JupyterLab, written by who writes the rest.
+    progress["echo"] = lambda text: _output_hook(
+        outputs,
+        cell,
+        state,
+        {"header": {"msg_type": "stream"}, "content": {"name": "stdin", "text": text}},
+    )
 
     def output_hook(msg: dict) -> t.Awaitable[None] | None:
         msg_type, content = msg["header"]["msg_type"], msg["content"]

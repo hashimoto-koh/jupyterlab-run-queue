@@ -204,6 +204,29 @@ async def test_an_input_is_answered_once(open_client, caplog):
     assert "secret-1" not in caplog.text
 
 
+async def test_the_answer_shows_in_the_outputs_and_a_password_does_not(open_client):
+    client = await open_client()
+    code = "a = input('Name? ')\nimport getpass\nb = getpass.getpass('Key? ')\nprint(len(b))"
+    (a,) = await client.submit(("A", code))
+
+    async def waiting(*known):
+        result = await client.result(a)
+        return result if result["input_id"] not in (None, *known) else None
+
+    first = await until(waiting)
+    await client.answer(a, first["input_id"], "Ada")
+    second = await until(lambda: waiting(first["input_id"]))
+    assert second["input"]["password"] is True
+    await client.answer(a, second["input_id"], "secret-2")
+
+    assert await states(client, a) == ["succeeded"]
+    outputs = (await client.result(a))["outputs"]
+    assert "".join(o["text"] for o in outputs if o["name"] == "stdin") == (
+        "Name?  Ada\nKey?  ········\n"
+    )
+    assert "secret-2" not in json.dumps(outputs)
+
+
 # -- kernels that go (T08)
 
 

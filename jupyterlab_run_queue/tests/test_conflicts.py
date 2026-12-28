@@ -68,3 +68,31 @@ async def test_warns_once_without_file_ids(jp_serverapp, monkeypatch, caplog):
     messages = [r.getMessage() for r in caplog.records if "jupyter_server_fileid" in r.getMessage()]
     assert len(messages) == 1
     assert "jupyter server extension enable jupyter_server_fileid" in messages[0]
+
+
+@pytest.mark.parametrize("backend", ["loro", "yjs"])
+def test_only_one_backend_opens_the_notebooks(
+    jp_configurable_serverapp, jp_server_config, backend
+):
+    """The Yjs plugins of `jupyter-collaboration` are off when the rooms are in Loro."""
+    config = {**jp_server_config, "RunQueueApp": {"collaboration_backend": backend}}
+    app = jp_configurable_serverapp(config=config)
+    assert app.web_app.settings["run_queue_collaboration_backend"] == backend
+    hook = app.web_app.settings.get("page_config_hook", lambda _handler, config: config)
+
+    config = hook(None, {"disabledExtensions": ["another", extension.YJS_NOTEBOOK_PLUGINS[0]]})
+
+    expected = {"another", *extension.YJS_NOTEBOOK_PLUGINS[: 2 if backend == "loro" else 1]}
+    assert len(config["disabledExtensions"]) == len(expected)
+    assert set(config["disabledExtensions"]) == expected
+
+
+def test_the_page_config_hook_of_the_server_still_applies(jp_configurable_serverapp):
+    app = jp_configurable_serverapp(
+        tornado_settings={"page_config_hook": lambda _handler, config: {**config, "own": True}}
+    )
+
+    config = app.web_app.settings["page_config_hook"](None, {})
+
+    assert config["own"] is True
+    assert config["disabledExtensions"] == list(extension.YJS_NOTEBOOK_PLUGINS)

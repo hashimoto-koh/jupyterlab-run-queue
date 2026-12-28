@@ -130,6 +130,12 @@ def _goes_back(document: LoroDoc, version: VersionVector) -> bool:
     return not document.is_shallow() or version.includes_vv(document.shallow_since_vv)
 
 
+#: What a cut leaves of a document that has no history to lose is about a half:
+#: a snapshot holds the content twice, as it is and as the edits that made it.
+#: Under this share, most of the document is about what is not there any more.
+HISTORY_FREE = 0.45
+
+
 class RoomHistory:
     """What a room server does about the history of its rooms.
 
@@ -198,8 +204,9 @@ class RoomHistory:
                 return False
             frontiers = due[-1][1]
         shallow = loro_call(room.doc.export, ExportMode.ShallowSnapshot(frontiers))
-        if len(shallow) > size * 0.75:
-            if room.connections and due[-1] is not versions[-1]:
+        if len(shallow) > size * HISTORY_FREE:
+            if frontiers.encode() != room.doc.oplog_frontiers.encode():
+                # The pages do not have all of it yet.
                 self._later(room)
             else:
                 self._not_under[room.id] = 2 * size
@@ -234,7 +241,9 @@ class RoomHistory:
             if not room.closed:
                 await room.server.flush_room(room, canonical=False)
 
-        if not any(task.get_name() == room.id for task in self._tasks):
+        # This may be called by the last try itself.
+        others = self._tasks - {asyncio.current_task()}
+        if not any(task.get_name() == room.id for task in others):
             self._spawn(again(), room.id)
 
     def _spawn(self, work: t.Coroutine, name: str = "") -> None:

@@ -130,6 +130,18 @@ def operation_id(value: str) -> str:
     return value
 
 
+def which_outputs(handler: APIHandler) -> t.Callable[[list[t.Any]], list[t.Any]]:
+    """The outputs a client wants of a result: ``?outputs=all|errors|none``."""
+    wanted = handler.get_query_argument("outputs", "all")
+    if wanted == "all":
+        return lambda outputs: outputs
+    if wanted == "errors":
+        return lambda outputs: [o for o in outputs if o.get("output_type") == "error"]
+    if wanted == "none":
+        return lambda outputs: []
+    raise invalid("'outputs' is one of all, errors and none.")
+
+
 def seen_of(item: t.Any) -> Seen:
     """A cell as the client saw it in the queue."""
     if not isinstance(item, dict) or not isinstance(item.get("cell_id"), str):
@@ -332,6 +344,7 @@ class KernelResultHandler(QueueAPIHandler):
     @answers_queue_errors
     async def get(self, kernel_id: str, request_id: str) -> None:
         """A request of the current generation, with its outputs so far."""
+        select = which_outputs(self)
         queue, document_id = await self.queue_of(
             kernel_id, self.get_query_argument("document_id"), READ
         )
@@ -348,7 +361,23 @@ class KernelResultHandler(QueueAPIHandler):
         answer = self._stack.describe(request)
         if asked is not None:
             answer["input"] = asdict(asked.input_request)
-        self.answer({**answer, "outputs": await self._stack.outputs(request)})
+        self.answer({**answer, "outputs": select(await self._stack.outputs(request))})
+
+
+class DocumentHandler(QueueAPIHandler):
+    """``/documents?path=``"""
+
+    @tornado.web.authenticated
+    @answers_queue_errors
+    async def get(self) -> None:
+        """The id of a notebook, for a page that did not open it in a shared room."""
+        await self.require(READ)
+        path = self.get_query_argument("path").strip("/")
+        exists = await ensure_async(self.contents_manager.file_exists(path))
+        document_id = self._documents.id_of(path) if exists else None
+        if document_id is None:
+            raise QueueError(404, "unknown_document", "There is no such document.")
+        self.answer({"document_id": document_id})
 
 
 class DocumentResultsHandler(QueueAPIHandler):
@@ -357,7 +386,12 @@ class DocumentResultsHandler(QueueAPIHandler):
     @tornado.web.authenticated
     @answers_queue_errors
     async def get(self, document_id: str, request_id: str | None = None) -> None:
-        """The results kept for a document, whatever kernel they came from."""
+        """The results kept for a document, whatever kernel they came from.
+
+        The list takes ``?request_id=`` (as many as wanted) or ``?batch_id=``
+        for these only, or ``?latest=1`` for the last execution of each cell.
+        """
+        select = which_outputs(self)
         await self.require(READ)
         document_id = self._documents.normalize(document_id)
         if self._documents.path_of(document_id) is None:
@@ -365,7 +399,17 @@ class DocumentResultsHandler(QueueAPIHandler):
         store = self._stack.store
         expired = store.expired(document_id)
         if request_id is None:
-            results = store.of_document(document_id)
+            if self.get_query_argument("latest", ""):
+                results = store.latest(document_id)
+            else:
+                results = store.of_document(document_id)
+            ids = set(self.get_query_arguments("request_id"))
+            batch_id = self.get_query_argument("batch_id", None)
+            if ids:
+                results = [r for r in results if r["request_id"] in ids]
+                expired = [e for e in expired if e["request_id"] in ids]
+            if batch_id is not None:
+                results = [r for r in results if r["batch_id"] == batch_id]
             self.answer({"document_id": document_id, "results": results, "expired": expired})
             return
         result = store.describe(request_id)
@@ -378,7 +422,7 @@ class DocumentResultsHandler(QueueAPIHandler):
         outputs = await store.outputs(request_id)
         if outputs is None:
             raise QueueError(410, "result_expired", "The result was removed.", cause="missing")
-        self.answer({**result, "outputs": outputs})
+        self.answer({**result, "outputs": select(outputs)})
 
 
 def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:
@@ -396,6 +440,7 @@ def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:
         (rf"{kernels}/requests/{request_id}/input", RequestInputHandler, options),
         (rf"{kernels}/stop-after-current", StopAfterCurrentHandler, options),
         (rf"{kernels}/results/{request_id}", KernelResultHandler, options),
+        (r"/api/run-queue/v1/documents", DocumentHandler, options),
         (documents, DocumentResultsHandler, options),
         (rf"{documents}/{request_id}", DocumentResultsHandler, options),
     ]

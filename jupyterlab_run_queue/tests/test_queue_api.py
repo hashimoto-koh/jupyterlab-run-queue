@@ -383,3 +383,41 @@ async def test_the_oldest_results_make_room_for_the_new_ones(open_client, stack,
     ]
     status, answer = await client.call("GET", *results, requests[0], ok=False)
     assert (status, answer["reason"], answer["cause"]) == (410, "result_expired", "kernel_limit")
+
+
+async def test_the_results_a_page_asks_for(open_client):
+    client = await open_client()
+    ids = await client.submit(("A", "print('a')"), ("B", "print('b')\n1/0"), ("A", "print('c')"))
+    await client.ended(ids[1])
+    (again,) = await client.submit(("A", "print('d')"))
+    await client.ended(again)
+    results = ("documents", client.document_id, "results")
+
+    async def listed(**query):
+        return [r["request_id"] for r in (await client.call("GET", *results, **query))["results"]]
+
+    assert await listed() == [*ids, again]
+    # Of A, the one that was skipped did not run.
+    assert sorted(await listed(latest=1)) == sorted([again, ids[1]])
+    assert await listed(request_id=ids[2]) == [ids[2]]
+    batch_id = (await client.result(ids[0]))["batch_id"]
+    assert await listed(batch_id=batch_id) == ids
+
+    for wanted, kinds in (("all", ["stream", "error"]), ("errors", ["error"]), ("none", [])):
+        for answer in (
+            await client.result(ids[1], outputs=wanted),
+            await client.call("GET", *results, ids[1], outputs=wanted),
+        ):
+            assert [o["output_type"] for o in answer["outputs"]] == kinds
+    status, _ = await client.call("GET", *results, ids[1], outputs="some", ok=False)
+    assert status == 400
+
+
+async def test_the_id_of_a_notebook_by_its_path(open_client, denied):
+    client = await open_client()
+    assert (await client.call("GET", "documents", path=client.path))["document_id"] == (
+        client.document_id
+    )
+    assert (await client.call("GET", "documents", path="none.ipynb", ok=False))[0] == 404
+    denied.add(("read", "contents"))
+    assert (await client.call("GET", "documents", path=client.path, ok=False))[0] == 403

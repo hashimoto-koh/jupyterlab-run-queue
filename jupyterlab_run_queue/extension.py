@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import os
+import typing as t
 from pathlib import Path
 
 from jupyter_core.paths import jupyter_data_dir
@@ -34,6 +35,13 @@ RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
 #: Server extensions that serve the same routes: with one of them enabled, a
 #: request could reach either.
 CONFLICTING_EXTENSIONS = ("jupyter_server_nbmodel",)
+
+#: The JupyterLab plugins of `jupyter-collaboration` that open the notebooks in
+#: its rooms; also in `src/loro/plugins.ts`, for a page made otherwise.
+YJS_NOTEBOOK_PLUGINS = (
+    "@jupyter/docprovider-extension:ynotebook",
+    "@jupyter/collaboration-extension:userEditorCursors",
+)
 
 #: Environment variable naming the collaboration backend, `loro` or `yjs`.
 BACKEND_ENV = "JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND"
@@ -204,6 +212,15 @@ class RunQueueApp(ExtensionApp):
         ),
     )
 
+    loro_history_lag = Float(
+        60.0,
+        config=True,
+        help=(
+            "Seconds of history a notebook keeps for the pages connected to it when its "
+            "history is cut: a page further behind catches up from the files."
+        ),
+    )
+
     loro_history_max_bytes = Int(
         512 * 1024 * 1024,
         config=True,
@@ -248,6 +265,7 @@ class RunQueueApp(ExtensionApp):
             idle_timeout=self.loro_room_idle_timeout,
             history_limit=self.loro_history_limit,
             history_max_bytes=self.loro_history_max_bytes,
+            history_lag=self.loro_history_lag,
             history_max_age=self.result_lifetime,
         )
 
@@ -284,6 +302,7 @@ class RunQueueApp(ExtensionApp):
 
             self.loro_service = self._loro_service()
             resolver = self.loro_service.resolver
+            self._disable_yjs_notebooks()
             self.handlers.extend(
                 [
                     (
@@ -365,6 +384,24 @@ class RunQueueApp(ExtensionApp):
                 ),
             ]
         )
+
+    def _disable_yjs_notebooks(self) -> None:
+        """Keep `jupyter-collaboration` from opening the notebooks in rooms of its own.
+
+        The page would edit one document, and the cells write into another.
+        """
+        settings = self.serverapp.web_app.settings
+        previous = settings.get("page_config_hook")
+
+        def hook(handler: t.Any, page_config: dict[str, t.Any]) -> dict[str, t.Any]:
+            if previous is not None:
+                page_config = previous(handler, page_config)
+            disabled = list(page_config.get("disabledExtensions", ()))
+            disabled += [name for name in YJS_NOTEBOOK_PLUGINS if name not in disabled]
+            page_config["disabledExtensions"] = disabled
+            return page_config
+
+        settings["page_config_hook"] = hook
 
     async def _on_kernel_action(self, logger, schema_id: str, data: dict) -> None:
         """Jupyter Server interrupted a kernel, for whoever asked it to."""

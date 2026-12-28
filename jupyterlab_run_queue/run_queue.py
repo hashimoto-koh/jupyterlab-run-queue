@@ -135,7 +135,11 @@ class Request:
     def summary(self) -> dict[str, t.Any]:
         """What a list shows: neither the outputs nor the whole code."""
         first = next((line.strip() for line in self.cell.code.splitlines() if line.strip()), "")
+        # What runs can be compared with what a page shows; the ones that wait
+        # may still change, and there can be many.
+        digest = {"code_digest": self.code_digest} if self.state in ACTIVE else {}
         return {
+            **digest,
             "request_id": self.request_id,
             "batch_id": self.batch_id,
             "cell_id": self.cell.cell_id,

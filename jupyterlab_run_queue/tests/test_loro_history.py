@@ -107,6 +107,23 @@ async def test_a_notebook_that_is_long_itself_is_left_alone(open_room, history, 
     assert not room.doc.is_shallow()
 
 
+async def test_a_long_notebook_is_not_tried_again_and_again(
+    open_room, history, connect, service, monkeypatch
+):
+    room = await open_room()
+    async with connect(room.id):
+        cell = await service.resolver.get_cell("first", document_id=room.id)
+        for turn in range(6):
+            cell.append_output(_image(turn))
+        cell.release()
+        await service.server.flush_room(room)
+        await eventually(lambda: room.id in history._not_under)
+        tries = []
+        monkeypatch.setattr(history, "_later", lambda room: tries.append(room.id))
+        await service.server.flush_room(room, canonical=False)
+        assert (history.cuts, tries) == (0, [])
+
+
 async def test_connected_pages_go_on(open_room, run, history, connect, service):
     """Both ways, and what a cell writes while the document is replaced."""
     room = await open_room()

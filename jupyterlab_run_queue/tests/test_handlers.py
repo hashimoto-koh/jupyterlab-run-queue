@@ -283,7 +283,6 @@ async def test_pending_execute_returns_stream_outputs(
     assert document["cells"][0]["metadata"]["jupyterlab_run_queue"] == {
         "requestId": request_id,
         "kernelId": kernel["id"],
-        "requestUrl": location,
     }
 
     response = await _wait_request(jp_fetch, location)

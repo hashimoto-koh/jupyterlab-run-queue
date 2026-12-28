@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.run_queue import CANCELLED, SKIPPED
 
 #: Why a result is not there any more.
 TOO_OLD = "too_old"
@@ -141,6 +142,17 @@ class ResultStore:
             for request_id, entry in list(self._entries.items())
             if entry.meta["document_id"] == document_id
         ]
+
+    def latest(self, document_id: str) -> list[dict[str, t.Any]]:
+        """Of each cell, the last request that was sent to the kernel."""
+        cells: dict[str, dict[str, t.Any]] = {}
+        for result in self.of_document(document_id):
+            if result["started"] is None or result["state"] in (CANCELLED, SKIPPED):
+                continue
+            last = cells.get(result["cell_id"])
+            if last is None or last["started"] <= result["started"]:
+                cells[result["cell_id"]] = result
+        return list(cells.values())
 
     def expired(self, document_id: str) -> list[dict[str, t.Any]]:
         """The results of a document that were forgotten, and why."""
