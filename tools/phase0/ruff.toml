@@ -1,0 +1,5 @@
+# Standalone probes assert, print and start servers, like the upstream tests.
+extend = "../../pyproject.toml"
+
+[lint]
+extend-ignore = ["C408", "S101", "T201"]
