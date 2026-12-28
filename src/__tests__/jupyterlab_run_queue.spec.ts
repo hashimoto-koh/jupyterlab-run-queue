@@ -5,17 +5,11 @@
  */
 
 import type { CodeCell } from '@jupyterlab/cells';
-import {
-  clearServerExecutionMetadata,
-  getServerExecutionMetadata,
-  isClientOwnedExecution,
-  markClientOwnedExecution,
-  unmarkClientOwnedExecution,
-  setServerExecutionMetadata
-} from '../executionMetadata';
+import { executionOf } from '../executionMetadata';
 import {
   isOutputPrefix,
-  reconcileOutputSnapshot
+  reconcileOutputSnapshot,
+  normalizeServerOutputs
 } from '../outputReconciliation';
 import { KernelSubmissionQueue } from '../submissionQueue';
 import { restoreKernelModelStatus, restoreKernelStatus } from '../kernelStatus';
@@ -135,39 +129,17 @@ describe('jupyterlab-run-queue', () => {
     expect(setOutputs).toHaveBeenCalledWith(updated);
   });
 
-  it('persists the request identity needed after refresh', () => {
-    let metadata: unknown;
-    const cell = {
-      model: {
-        getMetadata: () => metadata,
-        setMetadata: (_key: string, value: unknown) => {
-          metadata = value;
-        },
-        deleteMetadata: () => {
-          metadata = undefined;
-        }
-      }
-    } as unknown as CodeCell;
-    const execution = {
-      kernelId: 'kernel-id',
-      requestId: 'request-id',
-      requestUrl: '/api/kernels/kernel-id/requests/request-id'
-    };
+  it('reads the request a cell is marked with', () => {
+    const marked = (metadata: unknown): string | null =>
+      executionOf({
+        model: { getMetadata: () => metadata }
+      } as unknown as CodeCell);
 
-    setServerExecutionMetadata(cell, execution);
-    expect(getServerExecutionMetadata(cell)).toEqual(execution);
-    clearServerExecutionMetadata(cell);
-    expect(getServerExecutionMetadata(cell)).toBeUndefined();
-  });
-
-  it('distinguishes live executions from requests inherited after refresh', () => {
-    const { cell } = createCell([]);
-
-    expect(isClientOwnedExecution(cell)).toBe(false);
-    markClientOwnedExecution(cell);
-    expect(isClientOwnedExecution(cell)).toBe(true);
-    unmarkClientOwnedExecution(cell);
-    expect(isClientOwnedExecution(cell)).toBe(false);
+    expect(marked({ requestId: 'request-id', kernelId: 'k' })).toBe(
+      'request-id'
+    );
+    expect(marked(undefined)).toBeNull();
+    expect(marked({ requestId: 1 })).toBeNull();
   });
 
   it('serializes request submission to the same kernel', async () => {
@@ -219,5 +191,14 @@ describe('jupyterlab-run-queue', () => {
     expect(add).toHaveBeenCalledTimes(1);
     expect(add).toHaveBeenCalledWith(stream('2\n'));
     expect(setOutputs).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['10%\r50%\r100%', '100%'],
+    ['ab\bc\n', 'ac\n'],
+    ['a\r\nb', 'a\nb'],
+    ['1234567\rabc', 'abc4567']
+  ])('shows the stream %j as a terminal does', (text, shown) => {
+    expect(normalizeServerOutputs([stream(text)])[0].text).toBe(shown);
   });
 });

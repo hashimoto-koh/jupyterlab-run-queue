@@ -15,14 +15,12 @@ import {
 } from '../conflicts';
 import { NotebookCellServerExecutor } from '../executor';
 import packageData from '../../package.json';
-import { requestServer } from '../requestServer';
 
 jest.mock('@jupyterlab/apputils', () => ({
   Dialog: { okButton: jest.fn() },
   showDialog: jest.fn(async () => undefined)
 }));
 jest.mock('@jupyterlab/notebook', () => ({ KernelError: class {} }));
-jest.mock('../requestServer', () => ({ requestServer: jest.fn() }));
 
 describe('conflicts', () => {
   afterEach(() => {
@@ -58,8 +56,9 @@ describe('conflicts', () => {
   it('runs no cell while another server extension serves the routes', async () => {
     PageConfig.setOption(CONFLICTS_OPTION, '["jupyter_server_nbmodel"]');
     const onCellExecuted = jest.fn();
+    const fetch = jest.fn();
     const executor = new NotebookCellServerExecutor({
-      serverSettings: { baseUrl: 'http://localhost/' } as any
+      serverSettings: { baseUrl: 'http://localhost/', fetch } as any
     });
 
     const options: any = {
@@ -72,7 +71,7 @@ describe('conflicts', () => {
 
     expect(await Promise.all(all)).toEqual([false, false]);
     expect(showDialog).toHaveBeenCalledTimes(1);
-    expect(requestServer).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
     expect(onCellExecuted).not.toHaveBeenCalled();
     expect((showDialog as jest.Mock).mock.calls[0][0].body).toContain(
       'jupyter server extension disable jupyter_server_nbmodel'

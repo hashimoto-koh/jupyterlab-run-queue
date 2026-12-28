@@ -5,9 +5,10 @@
  */
 
 import type { CodeCell } from '@jupyterlab/cells';
+import { showDialog } from '@jupyterlab/apputils';
 import { KernelError } from '@jupyterlab/notebook';
 import { NotebookCellServerExecutor } from '../executor';
-import { requestServer } from '../requestServer';
+import { FakeServer, fakeSession, settle } from './fakeServer';
 
 /*
  * The real modules pull in the whole JupyterLab UI, which Jest cannot load
@@ -31,7 +32,6 @@ jest.mock('@jupyterlab/notebook', () => ({
     }
   }
 }));
-jest.mock('../requestServer', () => ({ requestServer: jest.fn() }));
 
 const errorOutput = {
   output_type: 'error',
@@ -40,72 +40,96 @@ const errorOutput = {
   traceback: ['Traceback (most recent call last)', 'ZeroDivisionError']
 };
 
-function createRun(source: string) {
+let server: FakeServer;
+let executor: NotebookCellServerExecutor;
+let sessionContext: any;
+let notebook: any;
+
+function createRun(
+  source: string,
+  id = 'cell-id',
+  metadata: { [key: string]: any } = {}
+) {
   const sharedModel = {
     getSource: () => source,
-    getId: () => 'cell-id',
-    getOutputs: () => [] as any[],
+    getId: () => id,
     execution_count: null as number | null,
     executionState: 'idle',
     changed: { connect: jest.fn(), disconnect: jest.fn() },
     transact: jest.fn((fn: () => void) => fn())
   };
   const clearExecution = jest.fn();
+  const outputs = { clear: jest.fn(), add: jest.fn() };
   const cell = {
     isDisposed: false,
     model: {
       type: 'code',
+      // As if the shared document were always ahead.
+      executionCount: 1,
       sharedModel,
       clearExecution,
-      getMetadata: jest.fn(),
-      deleteMetadata: jest.fn()
+      getMetadata: (key: string) => metadata[key]
     },
-    outputArea: { model: { clear: jest.fn(), add: jest.fn() } }
+    outputArea: { model: outputs }
   } as unknown as CodeCell;
   const onCellExecuted = jest.fn();
+  const onCellExecutionScheduled = jest.fn();
   const options: any = {
     cell,
-    notebook: { sharedModel: { getState: () => 'doc-id' } },
+    notebook,
     notebookConfig: { recordTiming: false },
     onCellExecuted,
-    onCellExecutionScheduled: jest.fn(),
-    sessionContext: {
-      isTerminating: false,
-      pendingInput: false,
-      hasNoKernel: false,
-      session: {
-        path: 'nb.ipynb',
-        kernel: { id: 'kernel-id', serverSettings: undefined }
-      }
-    }
+    onCellExecutionScheduled,
+    sessionContext
   };
-  const executor = new NotebookCellServerExecutor({
-    serverSettings: { baseUrl: 'http://localhost/' } as any
-  });
-  return { executor, options, onCellExecuted, clearExecution };
+  return {
+    options,
+    onCellExecuted,
+    onCellExecutionScheduled,
+    clearExecution,
+    outputs
+  };
 }
 
-function answer(data: object): void {
-  (requestServer as jest.Mock).mockResolvedValue({
-    status: 200,
-    json: async () => data
+/** What the promise of each cell came to. */
+function follow(promises: Promise<boolean>[]): unknown[] {
+  const known: unknown[] = promises.map(() => 'pending');
+  promises.forEach((promise, index) => {
+    promise.then(
+      value => (known[index] = value),
+      error => (known[index] = error)
+    );
   });
+  return known;
 }
 
 describe('NotebookCellServerExecutor.runCell', () => {
   beforeEach(() => {
-    (requestServer as jest.Mock).mockReset();
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    server = new FakeServer();
+    sessionContext = fakeSession();
+    notebook = {
+      collaborative: true,
+      sharedModel: { getState: () => 'doc-id' }
+    };
+    executor = new NotebookCellServerExecutor({
+      serverSettings: server.settings
+    });
+  });
+
+  afterEach(() => {
+    executor.queueOf(notebook, sessionContext).dispose();
+    jest.useRealTimers();
+    (showDialog as jest.Mock).mockReset();
   });
 
   it('signals the kernel error of a failed execution', async () => {
-    answer({
-      status: 'error',
-      execution_count: null,
-      outputs: JSON.stringify([errorOutput])
-    });
-    const { executor, options, onCellExecuted } = createRun('1/0');
+    const { options, onCellExecuted } = createRun('1/0');
 
-    await expect(executor.runCell(options)).resolves.toBe(true);
+    const ended = follow([executor.runCell(options)]);
+    await settle(300);
+    server.end('failed', { outputs: [errorOutput] });
+    await settle(1000);
 
     expect(onCellExecuted).toHaveBeenCalledTimes(1);
     const args = onCellExecuted.mock.calls[0][0];
@@ -114,14 +138,25 @@ describe('NotebookCellServerExecutor.runCell', () => {
     expect(args.error.errorName).toBe('ZeroDivisionError');
     expect(args.error.errorValue).toBe('division by zero');
     expect(args.error.traceback).toEqual(errorOutput.traceback);
+    // JupyterLab stops on this, and knows it by this message.
+    expect(ended[0]).toBe(args.error);
+    expect(args.error.message).toMatch(/^KernelReplyNotOK/);
   });
 
   it('signals no error for a successful execution', async () => {
-    answer({ status: 'ok', execution_count: null, outputs: '[]' });
-    const { executor, options, onCellExecuted } = createRun('1');
+    const { options, onCellExecuted, onCellExecutionScheduled } =
+      createRun('1');
 
-    await executor.runCell(options);
+    const ended = follow([executor.runCell(options)]);
+    await settle(300);
+    // Accepted by the server, which is not executed.
+    expect(onCellExecutionScheduled).toHaveBeenCalledTimes(1);
+    expect(onCellExecuted).not.toHaveBeenCalled();
+    expect(ended).toEqual(['pending']);
+    server.end('succeeded');
+    await settle(1000);
 
+    expect(ended).toEqual([true]);
     expect(onCellExecuted).toHaveBeenCalledWith(
       expect.objectContaining({ success: true })
     );
@@ -129,28 +164,31 @@ describe('NotebookCellServerExecutor.runCell', () => {
   });
 
   it('signals the caught error when the request fails', async () => {
-    const failure = new Error('network down');
-    (requestServer as jest.Mock).mockRejectedValue(failure);
-    const { executor, options, onCellExecuted } = createRun('1');
+    server.intercept = ({ method }) =>
+      method === 'POST'
+        ? { status: 403, body: { message: 'Forbidden' } }
+        : undefined;
+    const { options, onCellExecuted, onCellExecutionScheduled } =
+      createRun('1');
 
-    await expect(executor.runCell(options)).rejects.toBe(failure);
+    const ended = follow([executor.runCell(options)]);
+    await settle(1000);
 
-    expect(onCellExecuted).toHaveBeenCalledWith({
-      cell: options.cell,
-      success: false,
-      error: failure
-    });
+    expect(ended[0]).toMatchObject({ status: 403 });
+    expect(onCellExecuted.mock.calls).toEqual([
+      [{ cell: options.cell, success: false, error: ended[0] }]
+    ]);
+    expect(onCellExecutionScheduled).not.toHaveBeenCalled();
   });
 
   it.each(['', '   ', '\n\t \n'])(
     'does not submit the empty cell %j to the server',
     async source => {
-      const { executor, options, onCellExecuted, clearExecution } =
-        createRun(source);
+      const { options, onCellExecuted, clearExecution } = createRun(source);
 
       await expect(executor.runCell(options)).resolves.toBe(true);
 
-      expect(requestServer).not.toHaveBeenCalled();
+      expect(server.submitted()).toEqual([]);
       expect(clearExecution).toHaveBeenCalledTimes(1);
       expect(onCellExecuted).toHaveBeenCalledTimes(1);
       expect(onCellExecuted).toHaveBeenCalledWith({
@@ -161,14 +199,106 @@ describe('NotebookCellServerExecutor.runCell', () => {
   );
 
   it('still submits a cell with code', async () => {
-    answer({ status: 'ok', execution_count: null, outputs: '[]' });
-    const { executor, options, onCellExecuted } = createRun('1');
+    const { options, onCellExecuted } = createRun('1', 'A', {
+      tags: ['raises-exception']
+    });
 
-    await expect(executor.runCell(options)).resolves.toBe(true);
+    const ended = follow([executor.runCell(options)]);
+    await settle(300);
+    server.end('succeeded');
+    await settle(1000);
 
-    expect(requestServer).toHaveBeenCalledTimes(1);
+    expect(ended).toEqual([true]);
+    const posted = server.calls.filter(({ method }) => method === 'POST');
+    expect(posted.map(({ body }) => body.cells)).toEqual([
+      [
+        {
+          cell_id: 'A',
+          code: '1',
+          tags: ['raises-exception'],
+          record_timing: false
+        }
+      ]
+    ]);
     expect(onCellExecuted).toHaveBeenCalledWith(
       expect.objectContaining({ success: true })
     );
+  });
+
+  it.each([
+    ['cancelled', false, 0],
+    ['skipped', false, 0],
+    ['lost', false, 0],
+    ['interrupted', 'KeyboardInterrupt', 1]
+  ])('ends a cell that is %s once', async (state, value, signals) => {
+    const { options, onCellExecuted } = createRun('1');
+    const ended = follow([executor.runCell(options)]);
+    await settle(300);
+    server.end(state);
+    await settle(20_000);
+
+    expect((ended[0] as any).errorName ?? ended[0]).toBe(value);
+    expect(onCellExecuted).toHaveBeenCalledTimes(signals);
+    expect(showDialog).not.toHaveBeenCalled();
+  });
+
+  it('queues the cells of a loop together, and those of a command apart', async () => {
+    const runs = ['a', 'b', 'c', 'd'].map(name => createRun(name, name));
+    void executor.runCell(runs[0].options);
+    void executor.runCell(runs[1].options);
+    executor.endGesture();
+    void executor.runCell(runs[2].options);
+    await Promise.resolve();
+    void executor.runCell(runs[3].options);
+    await settle(1000);
+
+    expect(server.submitted()).toEqual([['a', 'b'], ['c'], ['d']]);
+  });
+
+  it('leaves the outputs of a cell that waits alone', async () => {
+    const [a, b] = [createRun('a', 'A'), createRun('b', 'B')];
+    void executor.runCell(a.options);
+    void executor.runCell(b.options);
+    await settle(1000);
+    for (const { outputs, clearExecution, options } of [a, b]) {
+      expect(outputs.clear).not.toHaveBeenCalled();
+      expect(clearExecution).not.toHaveBeenCalled();
+      expect(options.cell.model.sharedModel.executionState).toBe('idle');
+    }
+  });
+
+  it('starts one kernel for the gestures made before it is there', async () => {
+    sessionContext.hasNoKernel = true;
+    const { session } = sessionContext;
+    sessionContext.session = null;
+    sessionContext.startKernel = jest.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      sessionContext.session = session;
+      sessionContext.hasNoKernel = false;
+      return false;
+    });
+    const ended = follow([
+      executor.runCell(createRun('a', 'A').options),
+      executor.runCell(createRun('b', 'B').options)
+    ]);
+    await settle(500);
+    ended.push(...follow([executor.runCell(createRun('c', 'C').options)]));
+    expect(server.submitted()).toEqual([]);
+    await settle(1500);
+
+    expect(sessionContext.startKernel).toHaveBeenCalledTimes(1);
+    expect(server.submitted()).toEqual([['a', 'b'], ['c']]);
+    expect(ended).toEqual(['pending', 'pending', 'pending']);
+  });
+
+  it('does not report a cell that was closed meanwhile', async () => {
+    const { options, onCellExecuted } = createRun('1/0');
+    const ended = follow([executor.runCell(options)]);
+    await settle(300);
+    options.cell.isDisposed = true;
+    server.end('failed', { outputs: [errorOutput] });
+    await settle(1000);
+    expect(ended).toEqual([false]);
+    expect(onCellExecuted).not.toHaveBeenCalled();
   });
 });

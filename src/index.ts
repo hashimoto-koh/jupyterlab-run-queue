@@ -8,13 +8,13 @@ import { loroNotebook, sharedModelBinding } from './loro/plugins';
 import {
   conflictReporter,
   notebookCellExecutor,
-  notebookExecutionRestorer
+  notebookQueueDisplay
 } from './plugin';
 
 export default [
   conflictReporter,
   notebookCellExecutor,
-  notebookExecutionRestorer,
+  notebookQueueDisplay,
   sharedModelBinding,
   loroNotebook
 ];

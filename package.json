@@ -67,12 +67,16 @@
         "@jupyterlab/nbformat": "^4.4.0",
         "@jupyterlab/notebook": "^4.4.0",
         "@jupyterlab/outputarea": "^4.4.0",
+        "@jupyterlab/rendermime": "^4.4.0",
         "@jupyterlab/services": "^7.4.0",
         "@jupyterlab/settingregistry": "^4.4.0",
+        "@jupyterlab/statusbar": "^4.4.0",
         "@jupyterlab/translation": "^4.4.0",
         "@lumino/coreutils": "^2.1.0",
+        "@lumino/disposable": "^2.1.0",
         "@lumino/signaling": "^2.1.0",
         "@lumino/widgets": "^2.7.3",
+        "lib0": "^0.2.111",
         "vscode-languageserver-protocol": "^3.17.0"
     },
     "resolutions": {

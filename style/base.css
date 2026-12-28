@@ -3,3 +3,57 @@
  *
  * Distributed under the terms of the Modified BSD License.
  */
+
+/* The run queue in a cell: never in the way of its prompt, code or outputs. */
+.jp-RunQueue-cell {
+  position: relative;
+}
+
+.jp-RunQueue-status {
+  position: absolute;
+  right: 12px;
+  bottom: 2px;
+  z-index: 1;
+  padding: 0 6px;
+  border-radius: var(--jp-border-radius);
+  background: var(--jp-layout-color2);
+  color: var(--jp-ui-font-color1);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.jp-RunQueue-status:empty {
+  display: none;
+}
+
+.jp-RunQueue-note {
+  margin-left: calc(var(--jp-cell-prompt-width) + var(--jp-cell-padding));
+  padding: 2px 0;
+  color: var(--jp-ui-font-color2);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+}
+
+.jp-RunQueue-note button {
+  padding: 0 4px;
+  border: 1px solid var(--jp-border-color1);
+  border-radius: var(--jp-border-radius);
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  font-size: inherit;
+}
+
+.jp-RunQueue-result {
+  max-width: 80vw;
+  max-height: 60vh;
+  overflow: auto;
+}
+
+.jp-RunQueue-statusItem {
+  color: var(--jp-ui-font-color1);
+  font-size: var(--jp-ui-font-size1);
+  line-height: 24px;
+  white-space: nowrap;
+}

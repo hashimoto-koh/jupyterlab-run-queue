@@ -9,193 +9,28 @@ import {
   JupyterFrontEndPlugin
 } from '@jupyterlab/application';
 import { Dialog, Notification, showDialog } from '@jupyterlab/apputils';
-import { CodeCell } from '@jupyterlab/cells';
-import { URLExt } from '@jupyterlab/coreutils';
 import {
   INotebookCellExecutor,
   INotebookTracker,
   NotebookPanel
 } from '@jupyterlab/notebook';
-import { ServerConnection } from '@jupyterlab/services';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
+import { IStatusBar } from '@jupyterlab/statusbar';
 import {
   conflictingPlugins,
   conflictingServerExtensions,
   conflictMessage
 } from './conflicts';
+import { NotebookCellServerExecutor } from './executor';
+import { restoreKernelModelStatus } from './kernelStatus';
+import type { NotebookQueue } from './notebookQueue';
+import { NotebookView } from './notebookView';
+import { QueueNotifier, QueueStatus } from './queueStatus';
 import {
-  getServerExecutionMetadata,
-  isClientOwnedExecution,
-  setServerExecutionMetadata
-} from './executionMetadata';
-import {
-  NotebookCellServerExecutor,
-  resumeCellServerExecution
-} from './executor';
-import { restoreKernelModelStatus, restoreKernelStatus } from './kernelStatus';
-import {
-  isOutputRecoveryEnabled,
   OUTPUT_RECOVERY_SETTING,
   PLUGIN_ID,
   setOutputRecoveryEnabled
 } from './settings';
-
-const resumedRequests = new Set<string>();
-
-interface IActiveExecution {
-  cell_id?: string;
-  document_path?: string;
-  kernel_id: string;
-  request_id: string;
-  request_url: string;
-}
-
-async function resumeCellExecution(
-  cell: CodeCell,
-  panel: NotebookPanel,
-  app: JupyterFrontEnd
-): Promise<void> {
-  if (panel.isDisposed || !isOutputRecoveryEnabled()) {
-    return;
-  }
-
-  // Metadata created by the executor in this page is already being polled by
-  // that executor. The restorer only owns requests inherited across reloads.
-  if (isClientOwnedExecution(cell)) {
-    return;
-  }
-
-  const execution = getServerExecutionMetadata(cell);
-  if (!execution || resumedRequests.has(execution.requestId)) {
-    return;
-  }
-
-  resumedRequests.add(execution.requestId);
-  const requestUrl = execution.requestUrl.startsWith(
-    app.serviceManager.serverSettings.baseUrl
-  )
-    ? execution.requestUrl
-    : URLExt.join(
-        app.serviceManager.serverSettings.baseUrl,
-        execution.requestUrl
-      );
-  restoreKernelStatus(panel, 'busy');
-  void resumeCellServerExecution(
-    cell,
-    requestUrl,
-    app.serviceManager.serverSettings
-  )
-    .then(() => {
-      restoreKernelStatus(panel, 'idle');
-    })
-    .catch(error => {
-      restoreKernelStatus(panel, 'unknown');
-      console.error(
-        `Failed to resume server execution ${execution.requestId}.`,
-        error
-      );
-    })
-    .finally(() => {
-      resumedRequests.delete(execution.requestId);
-    });
-}
-
-async function watchNotebookExecutions(
-  panel: NotebookPanel,
-  app: JupyterFrontEnd
-): Promise<void> {
-  await Promise.all([panel.context.ready, panel.context.sessionContext.ready]);
-  // Everything below recovers an execution this page did not start: it reads
-  // the answers of the server rather than the shared document, which is what
-  // the setting turns on.
-  if (panel.isDisposed || !isOutputRecoveryEnabled()) {
-    return;
-  }
-
-  try {
-    await restoreKernelModelStatus(panel);
-  } catch (error) {
-    console.warn(
-      '[jupyterlab-run-queue] Failed to restore the kernel model status.',
-      error
-    );
-  }
-
-  const watchedCells = new WeakSet<CodeCell>();
-  const watchCells = (): void => {
-    for (const widget of panel.content.widgets) {
-      if (!(widget instanceof CodeCell) || watchedCells.has(widget)) {
-        continue;
-      }
-      watchedCells.add(widget);
-      widget.model.metadataChanged.connect((_sender, change) => {
-        if (change.key === 'jupyterlab_run_queue') {
-          void resumeCellExecution(widget, panel, app);
-        }
-      });
-      void resumeCellExecution(widget, panel, app);
-    }
-  };
-
-  // YStore/collaboration updates may restore the active request metadata just
-  // after the document context becomes ready. Keep watching instead of making
-  // restoration depend on that one timing window.
-  panel.content.modelContentChanged.connect(watchCells);
-  panel.disposed.connect(() => {
-    panel.content.modelContentChanged.disconnect(watchCells);
-  });
-  watchCells();
-
-  const kernelId = panel.context.sessionContext.session?.kernel?.id;
-  if (!kernelId) {
-    return;
-  }
-  const executeUrl = URLExt.join(
-    app.serviceManager.serverSettings.baseUrl,
-    `api/kernels/${kernelId}/execute`
-  );
-  try {
-    const response = await ServerConnection.makeRequest(
-      executeUrl,
-      { method: 'GET' },
-      app.serviceManager.serverSettings
-    );
-    if (!response.ok) {
-      throw await ServerConnection.ResponseError.create(response);
-    }
-    const payload = (await response.json()) as {
-      requests?: IActiveExecution[];
-    };
-    const documentPath = panel.context.sessionContext.session?.path;
-    for (const execution of payload.requests ?? []) {
-      if (
-        !execution.cell_id ||
-        (execution.document_path && execution.document_path !== documentPath)
-      ) {
-        continue;
-      }
-      const cell = panel.content.widgets.find(
-        widget =>
-          widget instanceof CodeCell &&
-          widget.model.sharedModel.getId() === execution.cell_id
-      );
-      if (!(cell instanceof CodeCell)) {
-        continue;
-      }
-      setServerExecutionMetadata(cell, {
-        kernelId: execution.kernel_id,
-        requestId: execution.request_id,
-        requestUrl: execution.request_url
-      });
-      void resumeCellExecution(cell, panel, app);
-    }
-  } catch (error) {
-    console.warn(
-      '[jupyterlab-run-queue] Failed to discover active executions.',
-      error
-    );
-  }
-}
 
 export const conflictReporter: JupyterFrontEndPlugin<void> = {
   id: 'jupyterlab-run-queue:conflicts',
@@ -234,7 +69,7 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
   {
     id: 'jupyterlab-run-queue:notebook-cell-executor',
     description:
-      'Add notebook cell executor that uses REST API instead of kernel protocol over WebSocket.',
+      'Runs the notebook cells through a queue on the server, that goes on without a page.',
     autoStart: true,
     provides: INotebookCellExecutor,
     optional: [ISettingRegistry],
@@ -245,6 +80,7 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
       const executor = new NotebookCellServerExecutor({
         serverSettings: app.serviceManager.serverSettings
       });
+      app.commands.commandExecuted.connect(() => executor.endGesture());
       // Whether the outputs are recovered over HTTP, now and whenever the
       // user changes their mind; the streaming path alone is the default.
       void settingRegistry
@@ -272,17 +108,77 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
     }
   };
 
-export const notebookExecutionRestorer: JupyterFrontEndPlugin<void> = {
-  id: 'jupyterlab-run-queue:notebook-execution-restorer',
-  description: 'Resumes server-side notebook executions after a page refresh.',
+export const notebookQueueDisplay: JupyterFrontEndPlugin<void> = {
+  id: 'jupyterlab-run-queue:notebook-queue-display',
+  description:
+    'Shows the run queue in the notebooks, whichever page queued the cells.',
   autoStart: true,
-  requires: [INotebookTracker],
-  activate: (app: JupyterFrontEnd, tracker: INotebookTracker): void => {
-    tracker.widgetAdded.connect((_sender, panel) => {
-      void watchNotebookExecutions(panel, app);
+  requires: [INotebookTracker, INotebookCellExecutor],
+  optional: [IStatusBar],
+  activate: (
+    app: JupyterFrontEnd,
+    tracker: INotebookTracker,
+    executor: INotebookCellExecutor,
+    statusBar: IStatusBar | null
+  ): void => {
+    if (
+      !(executor instanceof NotebookCellServerExecutor) ||
+      conflictingServerExtensions().length > 0
+    ) {
+      // Another extension executes the cells; `conflictReporter` says so.
+      return;
+    }
+    const status = new QueueStatus();
+    const queues = new Map<NotebookPanel, NotebookQueue>();
+    const showCurrent = (): void => {
+      const panel = tracker.currentWidget;
+      status.queue = (panel && queues.get(panel)) ?? null;
+    };
+    const follow = async (panel: NotebookPanel): Promise<void> => {
+      const { context } = panel;
+      await context.ready;
+      if (panel.isDisposed) {
+        return;
+      }
+      const queue = executor.queueOf(context.model, context.sessionContext);
+      queues.set(panel, queue);
+      new NotebookView(panel, queue);
+      new QueueNotifier(queue);
+      panel.disposed.connect(() => {
+        queues.delete(panel);
+        queue.dispose();
+      });
+      showCurrent();
+      await context.sessionContext.ready;
+      // A page opened while the kernel is busy missed the message saying so.
+      await restoreKernelModelStatus(panel);
+    };
+    const followed = (panel: NotebookPanel): void => {
+      void follow(panel).catch(reason => {
+        console.warn(
+          '[jupyterlab-run-queue] Failed to follow a notebook.',
+          reason
+        );
+      });
+    };
+    tracker.widgetAdded.connect((_sender, panel) => followed(panel));
+    tracker.forEach(followed);
+    tracker.currentChanged.connect(showCurrent);
+    statusBar?.registerStatusItem('jupyterlab-run-queue:status', {
+      item: status,
+      align: 'left',
+      rank: 3,
+      isActive: () => !status.isEmpty,
+      activeStateChanged: status.activeChanged
     });
-    tracker.forEach(panel => {
-      void watchNotebookExecutions(panel, app);
+    window.addEventListener('beforeunload', event => {
+      // Cells the server does not have would never run.
+      if ([...queues.values()].some(queue => queue.unsent > 0)) {
+        event.preventDefault();
+      }
+    });
+    window.addEventListener('online', () => {
+      queues.forEach(queue => queue.retry());
     });
   }
 };

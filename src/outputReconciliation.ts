@@ -7,14 +7,40 @@
 import type { CodeCell, ICodeCellModel } from '@jupyterlab/cells';
 import { JSONExt } from '@lumino/coreutils';
 
+/** The text a stream shows once `\r` and `\b` are applied, as JupyterLab does. */
+function displayedText(text: string): string {
+  if (!/[\r\b]/.test(text)) {
+    return text;
+  }
+  const shown: string[] = [];
+  let cursor = 0;
+  for (const char of text) {
+    if (char === '\b') {
+      if (cursor > 0 && shown[cursor - 1] !== '\n') {
+        shown.splice(--cursor, 1);
+      }
+    } else if (char === '\r') {
+      while (cursor > 0 && shown[cursor - 1] !== '\n') {
+        cursor -= 1;
+      }
+    } else if (char === '\n') {
+      cursor = shown.push(char);
+    } else {
+      shown[cursor++] = char;
+    }
+  }
+  return shown.join('');
+}
+
 /**
- * Parse server outputs and apply JupyterLab's consecutive stream merge rule.
+ * Parse server outputs and apply JupyterLab's rules for the streams: those that
+ * follow each other are one, and it shows what a terminal would.
  */
 export function normalizeServerOutputs(outputs: string | unknown[]): any[] {
   const rawOutputs = (
     typeof outputs === 'string' ? JSON.parse(outputs) : outputs
   ) as any[];
-  return rawOutputs.reduce<any[]>((merged, output) => {
+  const outputsOnce = rawOutputs.reduce<any[]>((merged, output) => {
     const previous = merged[merged.length - 1];
     if (
       output.output_type === 'stream' &&
@@ -33,6 +59,12 @@ export function normalizeServerOutputs(outputs: string | unknown[]): any[] {
     }
     return merged;
   }, []);
+  for (const output of outputsOnce) {
+    if (output.output_type === 'stream') {
+      output.text = displayedText(streamText(output));
+    }
+  }
+  return outputsOnce;
 }
 
 function streamText(output: any): string {
@@ -198,4 +230,30 @@ export function reconcileOutputSnapshot(
     // represented as an append and still require authoritative replacement.
     sharedCodeCell.setOutputs(serverOutputs);
   }
+}
+
+/** Wait until the notebook shows an execution; it may never. */
+export async function untilShown(
+  cell: CodeCell,
+  { execution_count }: { execution_count: number | null },
+  timeout: number
+): Promise<void> {
+  const { model } = cell;
+  if (execution_count === null || model.executionCount === execution_count) {
+    return;
+  }
+  await new Promise<void>(resolve => {
+    const done = (): void => {
+      clearTimeout(timer);
+      model.sharedModel.changed.disconnect(check);
+      resolve();
+    };
+    const check = (): void => {
+      if (cell.isDisposed || model.executionCount === execution_count) {
+        done();
+      }
+    };
+    const timer = setTimeout(done, timeout);
+    model.sharedModel.changed.connect(check);
+  });
 }
