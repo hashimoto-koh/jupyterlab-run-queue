@@ -11,6 +11,15 @@
 - The other extensions that execute cells are disabled in JupyterLab, or named together with the
   command that disables them. Beside an enabled `jupyter_server_nbmodel`, this extension stays
   inactive.
+- Run queue API, under `/api/run-queue/v1`: queue a batch of cells once however often it is sent,
+  take cells out before they start, and read the results as often as needed. See the README.
+- An error skips the cells queued behind it for the same notebook only, and none when the cell is
+  tagged `raises-exception`. Running a cell again while it waits queues it twice.
+- `DELETE /api/kernels/{id}/requests/{id}` takes a waiting request out and no longer interrupts a
+  running one, which is answered `409`. The `cancel_grace_period` setting is gone.
+- A restarted kernel ends the requests of the previous one instead of leaving them pending.
+- The execution routes check the `kernels` and `contents` rights, and that the notebook runs on the
+  kernel. A kernel of another server (`server` in the body) is refused.
 
 ### Enhancements made
 

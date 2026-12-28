@@ -124,6 +124,10 @@ c.RunQueueApp.collaboration_backend = "yjs"
 With `yjs` everything behaves as before this flag existed; with `loro` the extension
 does not need `jupyter-collaboration` at all.
 
+With `yjs` a notebook is a shared document only while a page has it open, and for a minute
+after. The cells keep running, but what they print later is not in the notebook: it is in
+their [results](#run-queue-api) only.
+
 ### The Loro endpoints
 
 - `PUT /api/loro/session/{path}` answers `{"roomId", "fileId"?, "format": "json", "type": "notebook"}`.
@@ -191,6 +195,10 @@ browser console the ones that were already active. Disable those with
 | Setting (`c.RunQueueApp.…`) | Default | |
 | --- | --- | --- |
 | `collaboration_backend` | `loro` | `loro` or `yjs` |
+| `execute_reply_timeout` | `60.0` | Seconds to wait for the reply of a cell once its kernel is idle; `0` waits forever |
+| `document_timeout` | `2.0` | Seconds a cell waits for its notebook to open; past them it runs, and its outputs are in its result only |
+| `epoch_lifetime` | `600.0` | Seconds a batch or a stop can be sent again without being done twice |
+| `max_result_bytes` | `1000000000` | Bytes of results kept in memory per kernel, the oldest ones forgotten first |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
 | `loro_save_delay` | `1.0` | Seconds of quiet before a room is saved to its file |
 | `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks at save only |
@@ -334,7 +342,37 @@ request to avoid document model discrepancy; the document on the backend is only
 eventually identical with the frontends (document updates are not instantaneous).
 
 The `ExecutionStack` maintains an execution queue per kernel to ensure execution
-order.
+order. Only what goes through it is ordered: a console that sends code to the kernel
+itself is not.
+
+### Run queue API
+
+Clients queue cells, and take them out again, under `/api/run-queue/v1`:
+
+| Route | |
+| --- | --- |
+| `GET /kernels/{kernel}/queue?document_id=` | The requests of a notebook that run or wait, the `generation` of the kernel and the `epoch` to make operation ids with |
+| `POST /kernels/{kernel}/batches` | Queue up to 500 cells, all or none: `{document_id, generation, batch_id, cells: [{cell_id, code, tags?, record_timing?}]}` |
+| `GET /kernels/{kernel}/batches/{batch_id}?document_id=` | How that was answered |
+| `DELETE /kernels/{kernel}/queued/{request}?document_id=&generation=` | Take one request out before it starts |
+| `POST /kernels/{kernel}/stop-after-current` | Take every waiting request of the notebook out: `{document_id, generation, operation_id}` |
+| `GET /kernels/{kernel}/operations/{operation_id}?document_id=` | How that was answered |
+| `GET /kernels/{kernel}/results/{request}?document_id=` | State, outputs and execution number of a request |
+| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from |
+
+- `batch_id` and `operation_id` are `<epoch>.<8 to 64 letters, digits, - or _>`. Sent again, they
+  do nothing more and get the same answer. An old epoch is answered `410`.
+- A restarted kernel is another `generation`. What was queued before it does not run, and
+  operations that name the old one are answered `409`.
+- A request that has started is never removed (`409`), and removing never interrupts the kernel.
+  `POST /api/kernels/{kernel}/interrupt` does that.
+- A cell that fails skips the ones queued behind it for the same notebook, not those of other
+  notebooks on the kernel. One tagged `raises-exception` skips nothing.
+- Reading a result does not consume it. Results are in memory: they are lost when the server stops.
+- Reading takes the `read` and `execute` rights on `kernels` and `read` on `contents`; the rest also
+  takes `write` on `contents`. The notebook must have a session on the kernel.
+
+The routes under `/api/kernels/{kernel}` that the diagrams show go through the same queue.
 
 ---
 
