@@ -15,6 +15,7 @@ import jupyter_server
 import jupyter_server.services
 import jupyter_server.services.kernels
 import jupyter_server.services.kernels.kernelmanager
+import zmq
 from jupyter_core.utils import ensure_async
 
 from jupyterlab_run_queue.actions import (
@@ -52,6 +53,9 @@ CLEAN_INTERVAL = 600
 #: Seconds a kernel whose process died is waited for: it may be restarted.
 DEAD_KERNEL_TIMEOUT = 30
 
+#: Seconds the channel of the inputs is waited for, on a kernel that answers.
+STDIN_TIMEOUT = 5
+
 #: Shown for what was typed into a password field, as JupyterLab does.
 HIDDEN_INPUT = "·" * 8
 RESTARTED = "The kernel was restarted or shut down."
@@ -65,6 +69,24 @@ class _KernelReplacedError(Exception):
 
 class _DocumentMovedError(Exception):
     """The document runs on another kernel than the one the request was accepted for."""
+
+
+async def _connect_stdin(client: t.Any) -> None:
+    """Connect the channel of the inputs, and wait until the kernel can use it.
+
+    It is connected on its first use otherwise, along with the first request:
+    a kernel that asks for an input before that drops what it asks, and waits
+    for an answer that nobody knows to give.
+    """
+    context = client.context
+    # The default of the sockets made next: writable once connected, not before.
+    context.setsockopt(zmq.IMMEDIATE, 1)
+    try:
+        socket = client.stdin_channel.socket
+    finally:
+        context.setsockopt(zmq.IMMEDIATE, 0)
+    if not await ensure_async(socket.poll(STDIN_TIMEOUT * 1000, zmq.POLLOUT)):
+        get_logger().warning("The kernel may not be able to ask for an input yet.")
 
 
 class ExecutionStack:
@@ -294,6 +316,7 @@ class ExecutionStack:
             # the worker submits its first execution request.
             try:
                 await client.wait_for_ready()
+                await _connect_stdin(client)
             except BaseException:
                 if self.__kernel_clients.get(kernel_id) is client:
                     self._drop_client(kernel_id)

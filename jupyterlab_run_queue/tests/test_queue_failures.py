@@ -204,6 +204,44 @@ async def test_an_input_is_answered_once(open_client, caplog):
     assert "secret-1" not in caplog.text
 
 
+async def test_an_input_of_the_first_cell_is_not_lost(open_client, stack, monkeypatch):
+    """The kernel drops what it asks a client whose channel is not connected."""
+    client = await open_client("A")
+
+    async def relay(reader, writer):
+        async def copy(source, target):
+            while data := await source.read(65536):
+                target.write(data)
+                await target.drain()
+            target.close()
+
+        # The network is slow for this channel only.
+        await asyncio.sleep(0.5)
+        there = await asyncio.open_connection("127.0.0.1", port)
+        await asyncio.gather(copy(reader, there[1]), copy(there[0], writer))
+
+    server = await asyncio.start_server(relay, "127.0.0.1", 0)
+    get_client = stack._get_local_client
+
+    def get_slow_client(kernel_id):
+        nonlocal port
+        kernel_client = get_client(kernel_id)
+        port = kernel_client.stdin_port
+        kernel_client.stdin_port = server.sockets[0].getsockname()[1]
+        return kernel_client
+
+    port = 0
+    monkeypatch.setattr(stack, "_get_local_client", get_slow_client)
+    [a] = await client.submit(("A", "print(input('?'))"))
+
+    async def waiting():
+        return (await client.result(a))["input_id"]
+
+    await client.answer(a, await until(waiting), "x")
+    assert (await client.ended(a))["state"] == "succeeded"
+    server.close()
+
+
 async def test_the_answer_shows_in_the_outputs_and_a_password_does_not(open_client):
     client = await open_client()
     code = "a = input('Name? ')\nimport getpass\nb = getpass.getpass('Key? ')\nprint(len(b))"
