@@ -27,6 +27,14 @@
 ## jupyterlab-cell-queue
 
 - Source: <https://github.com/quietuseful/jupyterlab-cell-queue>
-- Reference for the panel and the queue commands, read at `0f82ca3e98207a4f60913c77384c21283e66f660`.
-- License: BSD-3-Clause, Copyright (c) 2026, jupyterlab-cell-queue contributors.
-- No file is copied so far. A file taken from it is listed here with its changes, and the copyright notice and the license are added to what the wheel and the sdist carry.
+- Read at `0f82ca3e98207a4f60913c77384c21283e66f660`.
+- License: BSD-3-Clause, Copyright (c) 2026, jupyterlab-cell-queue contributors. The text is in [LICENSE-jupyterlab-cell-queue](LICENSE-jupyterlab-cell-queue), which the wheel and the sdist carry. `panel.ts`, `panelRows.ts`, `icon.ts` and the rules of the panel in `base.css` name both copyrights.
+
+| Here                                     | From                                        | What changed                                                                                                                                                                                                        |
+| ---------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/panel.ts`                           | `src/panel.js`                              | TypeScript. Shows the queue of the server instead of one kept in the page; also edits, results and notes. Lines are kept between updates, so that the keyboard focus is                                             |
+| `src/panelRows.ts`                       | `src/format.js`                             | The preview of a code and the texts of the list, for the states of the server                                                                                                                                       |
+| `src/icon.ts`                            | `src/index.js`                              | The icon                                                                                                                                                                                                            |
+| `src/plugin.ts`, the commands            | `src/index.js`                              | The labels and the places of the commands. What they do is new                                                                                                                                                      |
+| `style/base.css`, the rules of the panel | `style/index.css`                           | Renamed classes, and rules for what is new                                                                                                                                                                          |
+| Not taken                                | `src/queue.js`, the Python package, `test/` | The page does not decide what runs next: the server does. The cases of the tests were read, and written again for the server, in `test_run_queue.py`, `queueEdits.spec.ts`, `panelRows.spec.ts` and `panel.spec.ts` |

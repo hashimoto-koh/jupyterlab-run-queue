@@ -4,12 +4,13 @@ Runs the cells of a notebook on the Jupyter server: a reload, a closed laptop or
 dropped connection does not stop them, and their outputs are in the notebook when you
 come back.
 
-> **Status: in development, not released.** The package is on neither PyPI nor npm. The
-> panel that shows the queue, and removes cells from it, is not there yet.
+> **Status: in development, not released.** The package is on neither PyPI nor npm.
 
 JupyterLab Run Queue is a fork of
 [`jupyter-server-nbmodel`](https://github.com/datalayer/jupyter-server-nbmodel) by
-Datalayer. It is maintained separately, and not endorsed by Datalayer.
+Datalayer, with the panel of
+[`jupyterlab-cell-queue`](https://github.com/quietuseful/jupyterlab-cell-queue) rewritten for a
+queue on the server. It is maintained separately, and not endorsed by either project.
 [UPSTREAM.md](UPSTREAM.md) records the revisions and the licenses.
 
 It is one Python package, `jupyterlab-run-queue`, that holds the server extension
@@ -117,15 +118,52 @@ Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row
   in the outputs, as `········` for a password.
 - **Edited cells.** A note under a cell says when its code is no longer the one that ran.
 - **Errors** skip the cells that wait behind, unless the cell is tagged `raises-exception`. An
-  interrupt stops the running cell and skips those that wait, tagged or not.
+  interrupt stops the running cell and skips those that wait, tagged or not. To let the running
+  cell finish, use *Stop After Current Cell* instead.
 - **A cell whose end is not known**, because its kernel died or the server stopped, says so. It is
   not run again by itself.
+
+### The Run Queue panel
+
+*Show Run Queue* in the command palette, the icon in the right sidebar, or a click on `Run Queue:`
+in the status bar. It lists the cells of the current notebook that run or wait, with their number,
+their first line and whether an edit has reached the server. A click on one goes to the cell, also
+after it moved.
+
+| Command | |
+| --- | --- |
+| *Stop After Current Cell* (`run-queue:stop-after-current`) | Takes every waiting cell of the notebook out. The running one goes on. Cells run later are queued as usual |
+| *Remove Selected Cells From Run Queue* (`run-queue:remove-selected-cells`) | Takes the selected cells out, however often they wait. Also in the context menu of a cell |
+| **Remove**, on a line of the panel | Takes that one request out |
+
+A cell that has started is never taken out, and none of these interrupts the kernel. If the server
+does not answer, the change is sent again until it does, in the order things were asked for.
+
+### Changing a cell that waits
+
+- **An edit** replaces the code that waits. It is sent half a second after the last key, or when the
+  editor loses the focus. Until the panel no longer says *edit not sent yet* or *sending the edit*,
+  the earlier code runs if the turn of the cell comes. Closing the page before that asks for a
+  confirmation.
+- Only the page where the edit was made sends it. A line that says *differs from the cell* waits with
+  another code than the cell has, for example because the file was changed by another program. *Use
+  the edited code* sends the one in the cell.
+- **A cell left empty** is not sent: the earlier code still waits.
+- **Deleting, splitting or merging** cells, or making them Markdown or raw, takes them out. Undoing
+  that does not queue them again. Moving a cell changes neither its place in the queue nor its code.
+- **Editing the running cell** changes nothing of what runs. Its outputs still go to the cell.
+
+### When the kernel goes away
+
+Restarting, changing or shutting down the kernel ends the cells that run and wait, for every notebook
+that uses it. A server can also be set to shut down idle kernels (`MappingKernelManager.cull_idle_timeout`,
+off by default): the variables are then lost, and with `cull_busy` even a running cell is ended. The
+panel says so when that is set. This extension does not change those settings.
 
 What differs from JupyterLab's own execution:
 
 - What a cell asks the page to do through the reply of the kernel is not done: `%load` and
   `%recall` do not fill a cell, `obj?` does not open the pager.
-- The code sent is the one of the moment a cell was run, not the one it has when its turn comes.
 - A notebook that is not shared (`yjs` without `jupyter-collaboration`) gets its outputs from the
   page. Cells that ended while it was closed offer them under the cell.
 
@@ -314,7 +352,7 @@ sequenceDiagram
     end
 ```
 
-The code runs as it was when the cell was run. A batch whose answer was lost is sent again with
+The code runs as it was when the cell was run, or last edited while it waited. A batch whose answer was lost is sent again with
 the same id, and queued once.
 
 The queue orders only what goes through it: a console that sends code to the kernel itself is not
@@ -347,6 +385,9 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   `POST /api/kernels/{kernel}/interrupt` does that.
 - A cell that fails skips the ones queued behind it for the same notebook, not those of other
   notebooks on the kernel. One tagged `raises-exception` skips nothing.
+- Each request of the queue has the first 16 digits of the SHA-256 of its code as `code_digest`, to
+  compare with a cell. A result has all 64. `idle_shutdown` is `null`, or says when the server shuts
+  the kernel down: `{seconds, busy, connected}`.
 - `PATCH` and `queued/remove` name every waiting request of a cell with its version, as the queue
   shows them. If another page changed the queue since, nothing changes and the answer is `409`.
 - A full queue is answered `429`, with `Retry-After`. Cells can still be taken out.

@@ -34,6 +34,14 @@
   that was restarted, is not sent again.
 - Waiting cells keep their outputs and number, and are marked _Queued_. A note says when the code of
   a cell is no longer the one that ran, and when the end of an execution is not known.
+- **Run Queue panel**: what runs and waits, with a button to take a cell out, _Stop After Current
+  Cell_, _Remove Selected Cells From Run Queue_, and the results that are not in the notebook.
+- An edit of a cell that waits changes the code that will run. Cells deleted, split, merged or
+  converted leave the queue.
+- An input asked by the first cell after the kernel started is no longer lost, which left the cell
+  running for ever: the server waits for its input channel to be connected.
+- _Undo Cell Operation_ and _Redo Cell Operation_ work on Loro notebooks: they failed with
+  "undoManager.on is not a function".
 - An input is asked on every page that has the notebook open, answered once, and shown in the
   outputs; a password is not.
 - A failed or interrupted cell rejects the promise of `runCell` with a `KernelError`, as in
