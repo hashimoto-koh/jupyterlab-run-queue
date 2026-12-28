@@ -12,6 +12,7 @@ import { INotebookCellExecutor, KernelError } from '@jupyterlab/notebook';
 import { ServerConnection } from '@jupyterlab/services';
 import { nullTranslator } from '@jupyterlab/translation';
 import { JSONExt } from '@lumino/coreutils';
+import { conflictingServerExtensions, conflictMessage } from './conflicts';
 import {
   clearServerExecutionMetadata,
   markClientOwnedExecution,
@@ -53,6 +54,7 @@ function createKernelError(
 export class NotebookCellServerExecutor implements INotebookCellExecutor {
   private _serverSettings: ServerConnection.ISettings;
   private _submissionQueue = new KernelSubmissionQueue();
+  private _conflictDialog: Promise<unknown> | null = null;
 
   /**
    * Constructor
@@ -89,6 +91,19 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
         onCellExecuted({ cell, success: true });
         break;
       case 'code':
+        if (conflictingServerExtensions().length > 0) {
+          // The routes are those of another extension: ask it nothing. Run All
+          // asks for every cell at once: they share one dialog.
+          this._conflictDialog ??= showDialog({
+            title: trans.__('Cell not executed'),
+            body: conflictMessage(conflictingServerExtensions(), []) ?? '',
+            buttons: [Dialog.okButton()]
+          }).finally(() => {
+            this._conflictDialog = null;
+          });
+          await this._conflictDialog;
+          return false;
+        }
         if (sessionContext) {
           if (sessionContext.isTerminating) {
             await showDialog({

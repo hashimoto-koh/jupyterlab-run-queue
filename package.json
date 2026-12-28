@@ -1,18 +1,18 @@
 {
     "name": "jupyterlab-run-queue",
     "version": "0.3.0",
-    "description": "A Jupyter Server extension to execute code cell on the server.",
+    "description": "Runs notebook cells on the Jupyter server, in order, with or without a browser connected.",
     "keywords": [
         "jupyter",
         "jupyterlab",
         "jupyterlab-extension"
     ],
-    "homepage": "https://github.com/datalayer/jupyter-server-nbmodel",
+    "homepage": "https://github.com/hashimoto-koh/jupyterlab-run-queue",
     "bugs": {
-        "url": "https://github.com/datalayer/jupyter-server-nbmodel/issues"
+        "url": "https://github.com/hashimoto-koh/jupyterlab-run-queue/issues"
     },
     "license": "BSD-3-Clause",
-    "author": "Datalayer",
+    "author": "JupyterLab Run Queue contributors",
     "files": [
         "lib/**/*.{d.ts,eot,gif,html,jpg,js,js.map,json,png,svg,woff2,ttf}",
         "style/**/*.{css,js,eot,gif,html,jpg,json,png,svg,woff2,ttf}",
@@ -23,7 +23,7 @@
     "style": "style/index.css",
     "repository": {
         "type": "git",
-        "url": "https://github.com/datalayer/jupyter-server-nbmodel.git"
+        "url": "https://github.com/hashimoto-koh/jupyterlab-run-queue.git"
     },
     "scripts": {
         "build": "jlpm build:lib && jlpm build:labextension:dev",
@@ -129,7 +129,9 @@
         "disabledExtensions": [
             "@jupyterlab/codemirror-extension:binding",
             "@jupyterlab/notebook-extension:cell-executor",
-            "@jupyter/docprovider-extension:notebook-cell-executor"
+            "@jupyter/docprovider-extension:notebook-cell-executor",
+            "@datalayer/jupyter-server-nbmodel",
+            "jupyterlab-cell-queue"
         ],
         "extension": true,
         "outputDir": "jupyterlab_run_queue/labextension",

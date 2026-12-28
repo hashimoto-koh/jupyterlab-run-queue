@@ -26,6 +26,7 @@ import {
   NotebookWidgetFactory
 } from '@jupyterlab/notebook';
 import { Contents, ServerConnection } from '@jupyterlab/services';
+import { conflictingServerExtensions } from '../conflicts';
 import { collaborationBackend } from './backend';
 import {
   LORO_CONTENT_PROVIDER_ID,
@@ -167,6 +168,10 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
     notebookFactory: NotebookWidgetFactory.IFactory,
     tracker: INotebookTracker
   ): void => {
+    if (conflictingServerExtensions().length > 0) {
+      // This server extension is inactive: there are no rooms to open.
+      return;
+    }
     if (collaborationBackend() === 'yjs') {
       // The Yjs collaboration opens the notebooks.
       return;

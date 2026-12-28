@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -25,6 +26,10 @@ from jupyterlab_run_queue.log import get_logger
 from jupyterlab_run_queue.resolver import BACKEND_LORO, BACKENDS
 
 RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
+
+#: Server extensions that serve the same routes: with one of them enabled, a
+#: request could reach either.
+CONFLICTING_EXTENSIONS = ("jupyter_server_nbmodel",)
 
 #: Environment variable naming the collaboration backend, `loro` or `yjs`.
 BACKEND_ENV = "JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND"
@@ -154,8 +159,31 @@ class RunQueueApp(ExtensionApp):
             idle_timeout=self.loro_room_idle_timeout,
         )
 
+    def _conflicting_extensions(self) -> list[str]:
+        extensions = self.serverapp.extension_manager.extensions
+        return [
+            name
+            for name in CONFLICTING_EXTENSIONS
+            if name in extensions and extensions[name].enabled
+        ]
+
     def initialize_handlers(self):
         self.loro_service = None
+        conflicts = self._conflicting_extensions()
+        if conflicts:
+            for name in conflicts:
+                get_logger().error(
+                    "%s is enabled and serves the same routes: jupyterlab_run_queue stays "
+                    "inactive. Run `jupyter server extension disable %s`, then restart the "
+                    "server.",
+                    name,
+                    name,
+                )
+            # The JupyterLab extension refuses to run cells, and says why.
+            self.serverapp.web_app.settings.setdefault("page_config_data", {})[
+                "runQueueConflicts"
+            ] = json.dumps(conflicts)
+            return
         if self.collaboration_backend == BACKEND_LORO:
             from jupyterlab_run_queue.loro_handlers import (
                 LoroSessionHandler,

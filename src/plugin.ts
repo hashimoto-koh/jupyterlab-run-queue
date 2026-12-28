@@ -8,6 +8,7 @@ import {
   JupyterFrontEnd,
   JupyterFrontEndPlugin
 } from '@jupyterlab/application';
+import { Dialog, Notification, showDialog } from '@jupyterlab/apputils';
 import { CodeCell } from '@jupyterlab/cells';
 import { URLExt } from '@jupyterlab/coreutils';
 import {
@@ -17,6 +18,11 @@ import {
 } from '@jupyterlab/notebook';
 import { ServerConnection } from '@jupyterlab/services';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
+import {
+  conflictingPlugins,
+  conflictingServerExtensions,
+  conflictMessage
+} from './conflicts';
 import {
   getServerExecutionMetadata,
   isClientOwnedExecution,
@@ -190,6 +196,39 @@ async function watchNotebookExecutions(
     );
   }
 }
+
+export const conflictReporter: JupyterFrontEndPlugin<void> = {
+  id: 'jupyterlab-run-queue:conflicts',
+  description: 'Says which other extensions execute the cells, and the fix.',
+  autoStart: true,
+  activate: (app: JupyterFrontEnd): void => {
+    const message = conflictMessage(
+      conflictingServerExtensions(),
+      conflictingPlugins(app)
+    );
+    if (message) {
+      console.error(`[jupyterlab-run-queue] ${message}`);
+      void app.started.then(() => {
+        // JupyterLab cuts a long notification: the commands go in a dialog.
+        Notification.error('Another extension executes the notebook cells.', {
+          autoClose: false,
+          actions: [
+            {
+              label: 'How to fix',
+              callback: () => {
+                void showDialog({
+                  title: 'JupyterLab Run Queue',
+                  body: message,
+                  buttons: [Dialog.okButton()]
+                });
+              }
+            }
+          ]
+        });
+      });
+    }
+  }
+};
 
 export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> =
   {

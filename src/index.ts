@@ -5,9 +5,14 @@
  */
 
 import { loroNotebook, sharedModelBinding } from './loro/plugins';
-import { notebookCellExecutor, notebookExecutionRestorer } from './plugin';
+import {
+  conflictReporter,
+  notebookCellExecutor,
+  notebookExecutionRestorer
+} from './plugin';
 
 export default [
+  conflictReporter,
   notebookCellExecutor,
   notebookExecutionRestorer,
   sharedModelBinding,
