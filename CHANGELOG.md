@@ -28,6 +28,19 @@
 - The history of a Loro room is cut when it is large.
 - A notebook file no longer disappears, or goes back to older outputs, when it is saved while it
   is checked for changes. A save that failed is tried again.
+- JupyterLab queues the cells of a **Run All**, or of a selection, in one request. The page can be
+  closed once the status bar no longer says that cells are being sent.
+- A lost answer is asked for again with the same id. A batch that was refused, or meant for a kernel
+  that was restarted, is not sent again.
+- Waiting cells keep their outputs and number, and are marked _Queued_. A note says when the code of
+  a cell is no longer the one that ran, and when the end of an execution is not known.
+- An input is asked on every page that has the notebook open, answered once, and shown in the
+  outputs; a password is not.
+- A failed or interrupted cell rejects the promise of `runCell` with a `KernelError`, as in
+  JupyterLab. The page no longer polls the routes under `/api/kernels`, and the metadata of a running
+  cell no longer holds a `requestUrl`.
+- With the Loro backend the server disables the notebook plugins of `jupyter-collaboration` in the
+  pages it serves: they opened the notebook in a room of their own.
 - The `kernel_error` of the execution events holds the names of the errors, not their messages.
 - The execution routes check the `kernels` and `contents` rights, and that the notebook runs on the
   kernel. A kernel of another server (`server` in the body) is refused.

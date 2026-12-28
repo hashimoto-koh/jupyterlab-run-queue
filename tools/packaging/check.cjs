@@ -134,10 +134,17 @@ async function main() {
     await context.request.get(base + '/api/status', { headers });
     const page = await context.newPage();
     const posts = [];
+    // Rooms of jupyter-collaboration opened for the notebook.
+    const yjsRooms = [];
     page.on('request', r => {
       const { pathname } = new URL(r.url());
-      if (r.method() === 'POST' && pathname.endsWith('/execute'))
+      if (
+        r.method() === 'POST' &&
+        /\/run-queue\/v1\/kernels\/[^/]+\/batches$/.test(pathname)
+      )
         posts.push(pathname);
+      if (/\/api\/collaboration\/session\/.*\.ipynb$/.test(pathname))
+        yjsRooms.push(pathname);
     });
     await page.goto(base + '/lab/tree/probe.ipynb', {
       waitUntil: 'domcontentloaded'
@@ -272,8 +279,10 @@ async function main() {
       assert.equal(report.advice, null);
       assert.equal(report.backend, BACKEND);
       assert.equal(report.room, BACKEND === 'loro' ? 'file id' : 404);
-      assert.ok(posts.every(x => x.startsWith('/a/b/api/kernels/')));
-      assert.equal(posts.length, SCENARIO === 'own' ? 2 : 0);
+      assert.ok(posts.every(x => x.startsWith('/a/b/api/run-queue/v1/')));
+      assert.equal(yjsRooms.length > 0, BACKEND === 'yjs');
+      // One batch for the two cells.
+      assert.equal(posts.length, SCENARIO === 'own' ? 1 : 0);
     } else if (SCENARIO === 'conflict') {
       assert.deepEqual(report.executors, mine);
       assert.match(report.dialog, /server extension disable jupyter_server_nb/);

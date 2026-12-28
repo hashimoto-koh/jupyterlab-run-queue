@@ -98,6 +98,37 @@ A notebook is known by its file id. The id follows a rename made in JupyterLab. 
 overwritten in place, by a tool that writes into the same inode, keeps the id: it is taken
 for the same notebook, and the changes are merged into the open room.
 
+## Running cells
+
+Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row.
+
+- **When the page can be closed.** The status bar shows `Run Queue:` with the cells that run and
+  wait. While it says *being sent*, the server does not have every cell yet, and closing the page
+  asks for a confirmation. After that the cells run without it.
+- **Waiting cells** are marked *Queued*, and keep their previous outputs and number until they
+  start.
+- **When the server does not answer**, the cells are sent again with the same id until it does, and
+  are queued once. The server refuses an id older than `epoch_lifetime`; the page then looks for the
+  cells in the queue and the results. What is run next waits, until the answer is known or you choose
+  *Give up* in the notification.
+- **A full queue, or a kernel that was restarted meanwhile**: nothing is queued, and a notification
+  says why. Nothing is sent again by itself.
+- **Inputs** are asked on every page that has the notebook open. The first answer is taken. It shows
+  in the outputs, as `········` for a password.
+- **Edited cells.** A note under a cell says when its code is no longer the one that ran.
+- **Errors** skip the cells that wait behind, unless the cell is tagged `raises-exception`. An
+  interrupt stops the running cell and skips those that wait, tagged or not.
+- **A cell whose end is not known**, because its kernel died or the server stopped, says so. It is
+  not run again by itself.
+
+What differs from JupyterLab's own execution:
+
+- What a cell asks the page to do through the reply of the kernel is not done: `%load` and
+  `%recall` do not fill a cell, `obj?` does not open the pager.
+- The code sent is the one of the moment a cell was run, not the one it has when its turn comes.
+- A notebook that is not shared (`yjs` without `jupyter-collaboration`) gets its outputs from the
+  page. Cells that ended while it was closed offer them under the cell.
+
 ## Collaboration backend: Loro or Yjs
 
 The notebook a cell writes its outputs into is a shared document. Two backends hold it:
@@ -192,9 +223,8 @@ cell with the Loro binding and any other shared model with JupyterLab's Yjs bind
 `jupyter-collaboration` is not needed with `loro`. If it is installed, its notebook
 plugins (`@jupyter/docprovider-extension:ynotebook` and
 `@jupyter/collaboration-extension:userEditorCursors`) cannot run beside the Loro
-backend: the extension takes them out when it starts before them, and names in the
-browser console the ones that were already active. Disable those with
-`jupyter labextension disable <id>`.
+backend: the server disables them in the pages it serves. No configuration file is
+changed, and they are back with `yjs`.
 
 ### Settings
 
@@ -216,6 +246,7 @@ browser console the ones that were already active. Disable those with
 | `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks at save only |
 | `loro_output_flush_interval` | `0.016` | Least time between two updates carrying a running cell's outputs; `0` sends one per turn of the event loop |
 | `loro_history_limit` | 32 MiB | Size of a Loro room above which its history is cut; `0` keeps it all |
+| `loro_history_lag` | `60.0` | Seconds of history kept in the room for the pages connected to it when its history is cut |
 | `loro_history_max_bytes` | 512 MiB | History kept per room once it was cut |
 | `loro_room_idle_timeout` | `60.0` | Seconds a room nobody is connected to stays in memory |
 
@@ -245,6 +276,8 @@ jupyter labextension list
 
 ### Existing notebooks stop receiving live outputs
 
+With the Yjs backend only.
+
 ---
 
 ![Work in progress](https://img.shields.io/badge/%E2%9A%A0%EF%B8%8F-Work%20in%20progress-E67E22?style=for-the-badge&labelColor=A0522D)
@@ -258,106 +291,34 @@ found, what writes the outputs in each mode, and the `outputRecovery` setting th
 
 ---
 
-## How does it works
+## How it works
 
-### Generic case
-
-Execution of a Python code snippet: `print("hello")`
-
-```mermaid
-sequenceDiagram
-    actor Frontend; participant Shared Document; actor Server; participant ExecutionStack; actor Kernel
-    Frontend->>Shared Document: [*] busy
-    Frontend->>+Server: POST /api/kernels/<id>/execute
-    Server->>+ExecutionStack: put() request into queue
-    ExecutionStack->>Kernel: Execute request msg
-    activate Kernel
-    ExecutionStack-->>Server: Task uid
-    Server-->>-Frontend: Returns task uid
-    loop Running
-        Kernel->>Server: stream / display_data / execute_result / error msg
-        Server->>Shared Document: Add output
-        Shared Document->>Frontend: Document update
-    end
-    loop While status is 202
-        Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-        Server->>ExecutionStack: get() task result
-        ExecutionStack-->>Server: outputs accumulated so far
-        Server-->>-Frontend: Request status 202 & outputs snapshot
-        Frontend->>Shared Document: Reconcile missing output updates
-    end
-    Kernel-->>Server: Execution reply
-    Server->>Shared Document: [𝒏] idle
-    Server-->>ExecutionStack: execution_count, status, outputs
-    Shared Document->>Frontend: [𝒏] idle
-    deactivate Kernel
-    Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-    Server->>ExecutionStack: get() task result
-    ExecutionStack-->>Server: execution_count, status, outputs
-    Server-->>-Frontend: Status 200 & { execution_count, status, outputs }
-```
-
-### With input case
-
-Execution of a Python code snippet: `input("Age:")`
+Running a cell, or many, is one request: the page sends the code of the cells as a batch, and
+the server queues them for the kernel, in order, one at a time.
 
 ```mermaid
 sequenceDiagram
-    actor Frontend; participant Shared Document; actor Server; participant ExecutionStack; actor Kernel
-    Frontend->>Shared Document: [*] busy
-    Frontend->>+Server: POST /api/kernels/<id>/execute
-    Server->>+ExecutionStack: put() request into queue
-    ExecutionStack->>Kernel: Execute request msg
-    activate Kernel
-    ExecutionStack-->>Server: Task uid
-    Server-->>-Frontend: Returns task uid
-    loop Running
-        Kernel->>Server: stream / display_data / execute_result / error msg
-        Server->>Shared Document: Add output
-        Shared Document->>Frontend: Document update
+    actor Page; participant Queue as Server queue; actor Kernel; participant Notebook as Shared notebook
+    Page->>+Queue: POST batches (the cells)
+    Queue-->>-Page: 202, a request id for each cell
+    Note over Page: from here on, the page can be closed
+    loop each cell
+        Queue->>Kernel: execute_request
+        Kernel->>Queue: outputs, idle, reply
+        Queue->>Notebook: outputs, execution number
+        Notebook-->>Page: the update, on every page open
     end
-    loop While status is 202
-        Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-        Server->>ExecutionStack: get() task result
-        ExecutionStack-->>Server: null
-        Server-->>-Frontend: Request status 202
+    loop while a page is open
+        Page->>Queue: GET queue
+        Queue-->>Page: what runs, waits, or asks for an input
     end
-    Kernel->>ExecutionStack: Set pending input
-    Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-    Server->>ExecutionStack: get() task result
-    ExecutionStack-->>Server: Pending input
-    Server-->>-Frontend: Status 300 & Pending input
-    Frontend->>+Server: POST /api/kernels/<id>/input
-    Server->>Kernel: Send input msg
-    Server-->>-Frontend: Returns
-    loop While status is 202
-        Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-        Server->>ExecutionStack: get() task result
-        ExecutionStack-->>Server: null
-        Server-->>-Frontend: Request status 202
-    end
-    Kernel-->>Server: Execution reply
-    Server->>Shared Document: [𝒏] idle
-    Server-->>ExecutionStack: execution_count, status, outputs
-    Shared Document->>Frontend: [𝒏] idle
-    deactivate Kernel
-    Frontend->>+Server: GET /api/kernels/<id>/requests/<uid>
-    Server->>ExecutionStack: get() task result
-    ExecutionStack-->>Server: execution_count, status, outputs
-    Server-->>-Frontend: Status 200 & { execution_count, status, outputs }
 ```
 
----
+The code runs as it was when the cell was run. A batch whose answer was lost is sent again with
+the same id, and queued once.
 
-![Note](https://img.shields.io/badge/%E2%84%B9%EF%B8%8F-Note-3498DB?style=for-the-badge&labelColor=1B5E8A)
-
-The code snippet is always sent in the body of the POST `/api/kernels/<id>/execute`
-request to avoid document model discrepancy; the document on the backend is only
-eventually identical with the frontends (document updates are not instantaneous).
-
-The `ExecutionStack` maintains an execution queue per kernel to ensure execution
-order. Only what goes through it is ordered: a console that sends code to the kernel
-itself is not.
+The queue orders only what goes through it: a console that sends code to the kernel itself is not
+ordered.
 
 ### Run queue API
 
@@ -375,7 +336,8 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 | `POST /kernels/{kernel}/requests/{request}/input` | Answer the input a request waits for, once: `{document_id, generation, input_id, value}` |
 | `GET /kernels/{kernel}/operations/{operation_id}?document_id=` | How that was answered |
 | `GET /kernels/{kernel}/results/{request}?document_id=` | State, outputs and execution number of a request |
-| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from |
+| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from. `latest=1` lists the last one of each cell; `request_id=` (repeated) and `batch_id=` choose some |
+| `GET /documents?path=` | The `document_id` of a notebook |
 
 - `batch_id` and `operation_id` are `<epoch>.<8 to 64 letters, digits, - or _>`. Sent again, they
   do nothing more and get the same answer. An old epoch is answered `410`.
@@ -392,6 +354,7 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   notebook went away before it ran), `skipped` (after a failure) or `lost` (it was sent, and what
   became of it is not known). A lost request is never run again by itself.
 - `outputs_incomplete` says that the kernel did not confirm the end of the outputs.
+- `outputs=all`, `errors` or `none` says which outputs the results come with.
 - Reading a result does not consume it. Results are written to `results_dir`, readable by their
   owner only, and are still there after the server restarts. They hold the outputs, and the first
   line of the code. `saved` and `save_problem` (`low_space`, `write_failed`) say whether one is on
@@ -400,7 +363,8 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 - Reading takes the `read` and `execute` rights on `kernels` and `read` on `contents`; the rest also
   takes `write` on `contents`. The notebook must have a session on the kernel.
 
-The routes under `/api/kernels/{kernel}` that the diagrams show go through the same queue.
+The older routes under `/api/kernels/{kernel}` (`execute`, `requests/{request}`, `input`) go
+through the same queue. The JupyterLab extension no longer uses them.
 
 ---
 
