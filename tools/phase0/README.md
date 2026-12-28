@@ -1,5 +1,8 @@
 # Upstream characterization
 
+> These probes characterize `jupyter-server-nbmodel` at `53f0c03`, before the package was renamed.
+> Run them from the commit that added them (`f811a1f`); later commits have other module names.
+
 These manual probes target the original server at `53f0c03a5c87c4e17e39430ac8c51b475b681cd6`.
 They document behavior that is expected to change. Keep the normal upstream tests
 and coverage checks separate. Use disposable Linux environments and synthetic data.

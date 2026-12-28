@@ -7,7 +7,7 @@ test('should emit an activation console message', async ({ page }) => {
     logs.push(message.text());
   });
 
-  await page.goto('http://localhost:8888/lab');
+  await page.goto('/lab');
 
   await expect
     .poll(

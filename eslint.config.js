@@ -18,6 +18,7 @@ module.exports = tseslint.config(
       'jupyterlab_run_queue/**',
       'lib/**',
       'node_modules/**',
+      'tools/**',
       'ui-tests/**',
       '**/*.d.ts',
       '**/__tests__/**',

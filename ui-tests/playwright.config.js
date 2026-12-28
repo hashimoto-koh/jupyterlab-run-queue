@@ -3,12 +3,17 @@
  */
 const baseConfig = require('@jupyterlab/galata/lib/playwright-config');
 
+// Never the port of a JupyterLab in use; jupyter_server_test_config.py reads it too.
+const port = process.env.JUPYTER_UI_TEST_PORT ?? '18888';
+const baseURL = `http://localhost:${port}`;
+
 module.exports = {
   ...baseConfig,
+  use: { ...baseConfig.use, baseURL },
   webServer: {
     command: 'jlpm start',
-    url: 'http://localhost:8888/lab',
+    url: `${baseURL}/lab`,
     timeout: 120 * 1000,
-    reuseExistingServer: !process.env.CI
+    reuseExistingServer: false
   }
 };
