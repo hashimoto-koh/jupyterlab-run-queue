@@ -4,6 +4,7 @@
 
 - Source: <https://github.com/datalayer/jupyter-server-nbmodel>
 - Forked at `53f0c03a5c87c4e17e39430ac8c51b475b681cd6` (0.3.0). The history is kept: `git diff 53f0c03` lists every change.
+- Merged since: `53ff8e434107105c8deb576931bff04dd025be04` (1.0.0, and the fix of `clear_output(wait=True)`, #108). This project did what #108 does already, and keeps its own code for it; the test is taken.
 - License: BSD-3-Clause, Copyright (c) 2024, Datalayer. The text is in [LICENSE](LICENSE), which the wheel and the sdist carry.
 - `docs/` and the entries of `CHANGELOG.md` up to 0.3.0 are upstream's, unchanged. This project does not publish `docs/`.
 

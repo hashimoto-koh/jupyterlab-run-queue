@@ -6,6 +6,8 @@
 
 - Forked from `jupyter-server-nbmodel` 0.3.0 and renamed; see [UPSTREAM.md](UPSTREAM.md), and
   the README for what changes in an existing configuration.
+- What `jupyter-server-nbmodel` changed up to 1.0.0 is in. JupyterLab 4.7 or later, Python 3.11 or later,
+  `loro` 1.21.3 or later and `loro-sync` 2.2.2 or later are required.
 - `jupyter-server-fileid` is a dependency, so that a room follows its notebook when it is
   renamed. When it is not enabled, no cell is queued, and a message says how to enable it: another
   notebook at the same path would get the outputs and the results.

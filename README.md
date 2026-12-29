@@ -40,8 +40,8 @@ for i in tqdm(range(100)):
 
 ## Requirements
 
-- Jupyter Server `>=2.0.1,<3`.
-- JupyterLab or Jupyter Notebook 7.
+- Python `>=3.11` and Jupyter Server `>=2.0.1,<3`.
+- JupyterLab `>=4.7,<5`, or a Jupyter Notebook 7 that is made with it.
 - Nothing else for live output sync: the extension hosts the shared notebooks itself, in
   [Loro](https://loro.dev) rooms.
 - `jupyter-server-fileid`, installed and enabled with this package. It tells a notebook from another
@@ -53,6 +53,7 @@ What it was tested with, on Linux with Chromium. Other versions may work.
 | | |
 | --- | --- |
 | Python, JupyterLab, Jupyter Server | 3.12, 4.7.0, 2.21.3 |
+| Loro | `loro` 1.21.3, `loro-sync` 2.2.2, `nbmodel` 2.1.3 |
 | Python kernel | ipykernel 7.4.0 |
 | Julia kernel | IJulia 1.34.5, with Julia 1.11.9 and 1.13.5 |
 | Widgets | ipywidgets 8.1.9 |

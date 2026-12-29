@@ -206,7 +206,8 @@ class RoomHistory:
                 # The pages do not have all of it yet.
                 self._later(room)
             else:
-                self._not_under[room.id] = 2 * size
+                # Not at the next save again, when the notebook itself grows.
+                self._not_under[room.id] = int(max(len(shallow) / HISTORY_FREE, size * 1.25))
             return False
         self._cutting.add(room.id)
         try:
