@@ -43,8 +43,9 @@ for i in tqdm(range(100)):
 - Jupyter Server `>=2.0.1,<3`.
 - JupyterLab or Jupyter Notebook 7.
 - Nothing else for live output sync: the extension hosts the shared notebooks itself, in
-  [Loro](https://loro.dev) rooms. `jupyter-server-fileid`, installed with this package,
-  lets a room follow its notebook when it is renamed.
+  [Loro](https://loro.dev) rooms.
+- `jupyter-server-fileid`, installed and enabled with this package. It tells a notebook from another
+  one put in its place, and follows it when it is renamed. Cells are not queued without it.
 - With the Yjs backend (see below): `jupyter-collaboration`.
 
 What it was tested with, on Linux with Chromium. Other versions may work.
@@ -123,6 +124,10 @@ A notebook is known by its file id. The id follows a rename made in JupyterLab. 
 overwritten in place, by a tool that writes into the same inode, keeps the id: it is taken
 for the same notebook, and the changes are merged into the open room.
 
+If the file id extension was disabled, running a cell says so and queues nothing: a notebook would be
+known by its path only, and the one that takes its place would get its outputs and its results. Run
+`jupyter server extension enable jupyter_server_fileid`, restart the server and reload the page.
+
 ## Running cells
 
 Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row.
@@ -161,7 +166,13 @@ after it moved.
 | **Remove**, on a line of the panel | Takes that one request out |
 
 A cell that has started is never taken out, and none of these interrupts the kernel. If the server
-does not answer, the change is sent again until it does, in the order things were asked for.
+does not answer, the change is sent again until it does, in the order things were asked for: cells run
+after it, and answers to an input, wait for it. If that took longer than `epoch_lifetime`, the queue and
+the results tell whether it was made. When it was not, a notification says so, and it is not made anew.
+When nothing tells, what comes next waits until you choose *Give up*.
+
+What you typed for an input is sent once. If it is not known whether the kernel got it, the cell asks
+again as long as the kernel waits, and what you did after it waits too.
 
 ### Changing a cell that waits
 
@@ -175,6 +186,7 @@ does not answer, the change is sent again until it does, in the order things wer
 - **A cell left empty** is not sent: the earlier code still waits.
 - **Deleting, splitting or merging** cells, or making them Markdown or raw, takes them out. Undoing
   that does not queue them again. Moving a cell changes neither its place in the queue nor its code.
+- **Clearing the outputs of the running cell** clears what it printed so far. What it prints next shows.
 - **Editing the running cell** changes nothing of what runs. Its outputs still go to the cell.
 
 ### When the kernel goes away
@@ -227,12 +239,36 @@ the notebook gets none of them.
 | The page asks to be reloaded | It was away for longer than the history goes back. Copy what you typed meanwhile, then reload |
 | The cells do not start | Another program may use the kernel, which the panel says. Interrupt or restart the kernel if it hangs |
 
+### With the `outputRecovery` setting
+
+It is off by default. When it is on, the open pages write the outputs in a shared notebook too, in case
+those of the server do not come. The server keeps every result: what is not written by a page is still
+under *Show*.
+
+- **A page writes only what it is sure of**: the last run of the cell, in a cell that nobody changed
+  since the page asked for the outputs, and that nobody cleared since the run started. After the server
+  was started again it is not known what ran last, and nothing is written.
+- **While a cell runs**, its outputs may show twice, or beside those of its run before, when several
+  pages write them at once.
+- **When it ended**, the pages that are open compare the cell with the result, and again when outputs or
+  a number come that are not those of the last run, as when a page that wrote them is connected again.
+  They put it right up to 5 times for each run. No page does if all of them were closed or opened since,
+  or saw the cell being cleared. To a page that was not connected, a run that it missed looks the same.
+- **Pages that lose the connection and write the same outputs** may, rarely, leave those of an earlier run
+  in the notebook, or show none that the notebook has. Open the notebook again to see what it has, or
+  run the cell again. The server still has the result of the last run.
+- **Outputs that were cleared may come back** when a page writes that did not hear of it: one that was
+  not connected, or was opened later. It cannot tell them from those that never came. The same goes for a
+  clear at the very moment the code clears them too.
+- **A result that the server fails to read** 10 times is left there, and the cell says so.
+
 ### What differs from JupyterLab's own execution
 
 - What a cell asks the page to do through the reply of the kernel is not done: `%load` and
   `%recall` do not fill a cell, `obj?` does not open the pager.
 - A notebook that is not shared (`yjs` without `jupyter-collaboration`) gets its outputs from the
-  page. Cells that ended while it was closed offer them under the cell.
+  page. Cells that ended while it was closed offer them under the cell. A display that another cell
+  updates (`update_display`) after its own cell ended does not change there.
 - IJulia 1.34 has no way to update a display from another cell, so that was tested with ipykernel only.
 
 #### Widgets
@@ -279,7 +315,8 @@ their [results](#run-queue-api) only.
 - `PUT /api/loro/session/{path}` answers `{"roomId", "fileId"?, "format": "json", "type": "notebook"}`.
   `roomId` is the file id of `jupyter-server-fileid` when that extension runs (it is
   then also returned as `fileId`), else an id derived from the path, which changes when
-  the notebook is renamed. `roomId` is the `document_id` of an execution request.
+  the notebook is renamed. `roomId` is the `document_id` of an execution request, which
+  has to be a file id.
 - `GET /api/loro/ws/notebook/{roomId}` is the room's WebSocket, speaking the
   [loro-sync](https://github.com/datalayer/loro-sync) protocol. It is authenticated like
   any Jupyter WebSocket (`?token=` or the login cookie). Who may write `contents`
@@ -351,10 +388,10 @@ changed, and they are back with `yjs`.
 | `epoch_lifetime` | `600.0` | Seconds a batch or a stop can be sent again without being done twice |
 | `max_queued_requests` | `1000` | Cells that may wait for one kernel |
 | `max_queued_bytes` | 16 MiB | Bytes of code that may wait for one kernel |
-| `max_operations`, `max_operation_bytes` | `100000`, 32 MiB | What is remembered per kernel to answer operations sent again |
+| `max_operations`, `max_operation_bytes` | `100000`, 32 MiB | What is remembered per kernel to answer operations sent again. A tenth is kept for taking cells out. At least 2 operations |
 | `results_dir` | Jupyter data dir | Where the results are kept |
 | `result_lifetime` | 7 days | Seconds a result is kept |
-| `max_result_bytes`, `max_total_result_bytes` | 1 GB, 5 GB | Bytes of results kept per kernel and in all, the oldest ones forgotten first |
+| `max_result_bytes`, `max_total_result_bytes` | 1 GB, 5 GB | Bytes of the files of the results kept per kernel and in all, the oldest ones forgotten first |
 | `min_free_bytes` | 2 GB | Space left free on the disk of the results |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
 | `loro_save_delay` | `1.0` | Seconds of quiet before a room is saved to its file |
@@ -453,7 +490,7 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 | `POST /kernels/{kernel}/requests/{request}/input` | Answer the input a request waits for, once: `{document_id, generation, input_id, value}` |
 | `GET /kernels/{kernel}/operations/{operation_id}?document_id=` | How that was answered |
 | `GET /kernels/{kernel}/results/{request}?document_id=` | State, outputs and execution number of a request |
-| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from. `latest=1` lists the last one of each cell; `request_id=` (repeated) and `batch_id=` choose some |
+| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from. `latest=1` lists the last one of each cell, and the last one the kernel was given when that is another; `request_id=` (repeated) and `batch_id=` choose some |
 | `GET /documents?path=` | The `document_id` of a notebook |
 
 - `batch_id` and `operation_id` are `<epoch>.<8 to 64 letters, digits, - or _>`. Sent again, they
@@ -464,12 +501,25 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   `POST /api/kernels/{kernel}/interrupt` does that.
 - A cell that fails skips the ones queued behind it for the same notebook, not those of other
   notebooks on the kernel. One tagged `raises-exception` skips nothing.
+- A notebook without a file id is answered `409` (`no_file_id`): nothing is queued.
+- `delivered` says that the kernel was given a request. Its cell keeps its outputs until then.
+- `time` is the clock of the server when it answered, to compare with when a request `started`.
+- The answer about one result says with `is_latest` whether nothing ran in the cell since. It is false
+  when that is not sure: for all that ran before the server was started, and once the last result of
+  the cell is not kept any more.
+- `changed_by` is the last operation that edited a request or took it out, if any. It is still there
+  when the operation itself is not known any more.
+- `clears` counts how often the code of a request cleared its outputs, and `emptied` how often the
+  notebook had some then.
+- An input that could not be given to the kernel is answered `500` (`input_not_sent`), and can be
+  answered again.
 - Each request of the queue has the first 16 digits of the SHA-256 of its code as `code_digest`, to
   compare with a cell. A result has all 64. `idle_shutdown` is `null`, or says when the server shuts
   the kernel down: `{seconds, busy, connected}`.
 - `PATCH` and `queued/remove` name every waiting request of a cell with its version, as the queue
   shows them. If another page changed the queue since, nothing changes and the answer is `409`.
-- A full queue is answered `429`, with `Retry-After`. Cells can still be taken out.
+- A full queue is answered `429`, with `Retry-After`. So is an operation when too many are remembered
+  (`too_many_operations`). Cells can still be taken out.
 - A request ends `succeeded`, `failed`, `interrupted`, `cancelled` (taken out, or its kernel or
   notebook went away before it ran), `skipped` (after a failure) or `lost` (it was sent, and what
   became of it is not known). A lost request is never run again by itself.
@@ -626,6 +676,12 @@ pytest jupyterlab_run_queue/tests/test_handlers.py
 
 # To run a specific test
 pytest jupyterlab_run_queue/tests/test_handlers.py -k "test_post_execute"
+
+# To play more of the random stories: on the queue, on a kernel, and on pages
+RUN_QUEUE_SEEDS=5000 RUN_QUEUE_API_SEEDS=20 pytest jupyterlab_run_queue/tests/test_random_operations.py
+SEEDS=1000 jlpm jest --coverage=false random
+# To play one again, with what happened in it
+SEED=17 jlpm jest --coverage=false randomOutputs
 ```
 
 ### Development uninstall

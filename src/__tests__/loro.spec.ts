@@ -4,6 +4,7 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
+import { correctLoroChanges } from '../loro/cellChanges';
 import { followOutputUpdates } from '../loro/outputUpdates';
 import { addUndoEvents } from '../loro/undoEvents';
 import { LoroNotebookProvider } from '@datalayer/loro-sync/jupyter';
@@ -688,6 +689,68 @@ describe('the undo of a cell operation', () => {
       ['redo', undefined]
     ]);
     notebook.dispose();
+  });
+});
+
+describe('the number of a cell that runs again', () => {
+  it('is told to be gone as JupyterLab expects it, before it hears of it', () => {
+    const server = new LoroNotebook();
+    const page = new LoroNotebook();
+    correctLoroChanges(page);
+    const heard: any[] = [];
+    // As the models of JupyterLab do: they listen when they hear of a cell.
+    page.changed.connect((_, { cellsChange }) => {
+      for (const { insert } of cellsChange ?? []) {
+        for (const cell of insert ?? []) {
+          (cell as any).changed.connect((_: unknown, change: any) => {
+            const { executionCountChange, executionStateChange } = change;
+            if (executionCountChange || executionStateChange) {
+              heard.push([
+                cell.getId(),
+                executionCountChange?.newValue,
+                executionStateChange?.newValue
+              ]);
+            }
+          });
+        }
+      }
+    });
+    const sync = (): void => {
+      server.doc.commit();
+      page.doc.import(
+        server.doc.export({ mode: 'update', from: page.doc.version() })
+      );
+    };
+    const run = (index: number, count: number | null, state: string): void => {
+      const cell = server.cells[index] as any;
+      server.transact(() => {
+        cell.execution_count = count;
+        cell.executionState = state;
+      });
+      sync();
+    };
+    const add = (index: number, id: string): void => {
+      server.insertCell(index, {
+        id,
+        cell_type: 'code',
+        source: id,
+        execution_count: 1
+      });
+      sync();
+    };
+
+    add(0, 'A');
+    run(0, null, 'running');
+    run(0, 2, 'idle');
+    add(1, 'B');
+    run(1, null, 'running');
+    expect(heard).toEqual([
+      ['A', null, 'running'],
+      ['A', 2, 'idle'],
+      ['B', null, 'running']
+    ]);
+    page.dispose();
+    server.dispose();
   });
 });
 

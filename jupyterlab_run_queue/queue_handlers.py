@@ -245,6 +245,7 @@ class BatchesHandler(QueueAPIHandler):
         )
         batch_id, cells = operation_id(batch_id), cells_of(items)
         queue, document_id = await self.queue_of(kernel_id, document_id, CHANGE)
+        self._documents.require_lasting(document_id)
         answer = queue.submit(document_id, batch_id, generation, cells)
         self._stack.wake(queue)
         self.answer(answer, HTTPStatus.ACCEPTED)
@@ -378,7 +379,10 @@ class KernelResultHandler(QueueAPIHandler):
         answer = self._stack.describe(request)
         if asked is not None:
             answer["input"] = asdict(asked.input_request)
-        self.answer({**answer, "outputs": select(await self._stack.outputs(request))})
+        outputs = select(await self._stack.outputs(request))
+        # Asked last: as sure as can be when the answer leaves.
+        latest = self._stack.is_latest(request_id)
+        self.answer({**answer, "is_latest": latest, "outputs": outputs})
 
 
 class DocumentHandler(QueueAPIHandler):
@@ -414,32 +418,33 @@ class DocumentResultsHandler(QueueAPIHandler):
         if self._documents.path_of(document_id) is None:
             raise QueueError(404, "unknown_document", "There is no such document.")
         store = self._stack.store
-        expired = store.expired(document_id)
+        # Nobody knows which notebook the others are of.
+        known = self._documents.is_lasting(document_id)
         if request_id is None:
-            if self.get_query_argument("latest", ""):
-                results = store.latest(document_id)
-            else:
-                results = store.of_document(document_id)
-            ids = set(self.get_query_arguments("request_id"))
+            ids = self.get_query_arguments("request_id") or None
             batch_id = self.get_query_argument("batch_id", None)
-            if ids:
-                results = [r for r in results if r["request_id"] in ids]
-                expired = [e for e in expired if e["request_id"] in ids]
+            results, expired = [], []
+            if known:
+                expired = store.expired(document_id, ids)
+                if self.get_query_argument("latest", ""):
+                    results = store.latest(document_id, ids)
+                else:
+                    results = store.of_document(document_id, ids)
             if batch_id is not None:
                 results = [r for r in results if r["batch_id"] == batch_id]
             self.answer({"document_id": document_id, "results": results, "expired": expired})
             return
-        result = store.describe(request_id)
+        result = store.describe(request_id) if known else None
         if result is None or result["document_id"] != document_id:
-            tombstone = next((e for e in expired if e["request_id"] == request_id), None)
-            if tombstone is not None:
+            for tombstone in store.expired(document_id, [request_id]) if known else ():
                 message = "The result was not kept."
                 raise QueueError(410, "result_expired", message, cause=tombstone["reason"])
             raise QueueError(404, "unknown_request", "There is no such result.")
         outputs = await store.outputs(request_id)
         if outputs is None:
             raise QueueError(410, "result_expired", "The result was removed.", cause="missing")
-        self.answer({**result, "outputs": select(outputs)})
+        latest = self._stack.is_latest(request_id)
+        self.answer({**result, "is_latest": latest, "outputs": select(outputs)})
 
 
 def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:

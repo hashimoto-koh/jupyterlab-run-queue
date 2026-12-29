@@ -18,6 +18,7 @@ import type {
   User
 } from '@jupyterlab/services';
 import { ISignal, Signal } from '@lumino/signaling';
+import { correctLoroChanges } from './cellChanges';
 import { followOutputUpdates } from './outputUpdates';
 import { addUndoEvents } from './undoEvents';
 
@@ -166,6 +167,7 @@ export class LoroContentProvider implements IContentProvider {
     const notebook = new LoroNotebook();
     addUndoEvents(notebook);
     followOutputUpdates(notebook);
+    correctLoroChanges(notebook);
     const open: IOpenNotebook = {
       path,
       notebook,

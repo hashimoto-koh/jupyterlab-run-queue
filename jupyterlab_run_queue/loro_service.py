@@ -440,9 +440,7 @@ class LoroDocumentResolver:
                 return LoroCellHandle(server, writer, node, cell_id)
             server.unpin(room)
         if not found:
-            get_logger().warning(
-                "Document at path %r with ID %r not found.", path, document_id
-            )
+            get_logger().warning("Document at path %r with ID %r not found.", path, document_id)
         else:
             get_logger().warning(
                 "Cell with ID %s not found in document at path %r with ID %r.",
@@ -512,9 +510,10 @@ class LoroRoomService:
         )
         self.server.on_open = self._room_opened
         self.server.on_evicted = self.store.forget
-        #: Whether an execution request runs: a cell that says it does, and is
-        #: not one of them, was left so by a server that stopped.
-        self.is_active: t.Callable[[str], bool] = lambda request_id: False
+        #: Whether an execution request runs in a room: a cell that says it does,
+        #: and is not one of them, was left so by a server that stopped, or is
+        #: in a copy of the notebook where it runs.
+        self.is_active: t.Callable[[str, str], bool] = lambda request_id, room_id: False
         if history_limit > 0:
             self.server.history = RoomHistory(
                 HistoryFiles(Path(snapshot_dir) / "history", history_max_bytes, history_max_age),
@@ -545,7 +544,8 @@ class LoroRoomService:
             self._warned_no_file_ids = True
             get_logger().warning(
                 "jupyter_server_fileid is not enabled: the room of a notebook follows its "
-                "path, not the file when it is renamed. Run `jupyter server extension enable "
+                "path, not the file when it is renamed, and no cell can be queued. Run "
+                "`jupyter server extension enable "
                 "jupyter_server_fileid`, then restart the server."
             )
         return path_room_id(path), None
@@ -596,7 +596,7 @@ class LoroRoomService:
             self._poller = asyncio.get_running_loop().create_task(self._poll_files())
 
     def _stop_abandoned(self, room: Room) -> None:
-        """No cell runs on the word of a server that stopped."""
+        """No cell runs on the word of a server that stopped, or of another notebook."""
         writer = self.server.writer(room)
         tree = writer.model.tree
         for node in tree.children(writer.model.root_id) or []:
@@ -606,7 +606,7 @@ class LoroRoomService:
             request = execution.value if execution is not None else None
             request_id = request.get("requestId") if isinstance(request, dict) else None
             running = state is not None and state.value == EXECUTION_RUNNING
-            if not (running or request_id) or (request_id and self.is_active(request_id)):
+            if not (running or request_id) or (request_id and self.is_active(request_id, room.id)):
                 continue
             with writer.transaction():
                 data.insert("execution_state", EXECUTION_IDLE)

@@ -68,7 +68,9 @@ export function describeQueue(queue: NotebookQueue | null): {
     parts.push(`${unsent} ${troubled ? 'not confirmed' : 'being sent'}`);
   }
   if (changing && troubled) {
-    parts.push('a change not confirmed');
+    parts.push(
+      queue.answering ? 'an input not confirmed' : 'a change not confirmed'
+    );
   }
   if (running) {
     parts.push(
@@ -109,10 +111,13 @@ export class QueueNotifier {
       this._timer = setTimeout(() => {
         this._timer = undefined;
         this._shown = Notification.warning(
-          this._queue.unsent > 0
-            ? `${cells(this._queue.unsent)} not confirmed by the server. ` +
+          this._queue.answering
+            ? 'It is not known whether the kernel got the input. ' +
+                'Answer again if the cell still asks for it: what you did after it waits.'
+            : this._queue.unsent > 0
+              ? `${cells(this._queue.unsent)} not confirmed by the server. ` +
                 'They are sent again, once each, until it answers.'
-            : 'A change of the queue is not confirmed by the server. ' +
+              : 'A change of the queue is not confirmed by the server. ' +
                 'It is sent again, and made once, until it answers.',
           {
             autoClose: false,
@@ -232,6 +237,8 @@ export function describeChange(
         return 'The cell does not wait any more: it runs, or ran. To stop it, interrupt the kernel.';
       case 'changed':
         return `${failed}: another page changes the queue too. Try again.`;
+      case 'late':
+        return `${failed}: the server did not answer for too long. Try again.`;
       case 'unconfirmed':
         return 'It is not known whether the queue was changed. Look at the list of the Run Queue.';
       case 'limit':

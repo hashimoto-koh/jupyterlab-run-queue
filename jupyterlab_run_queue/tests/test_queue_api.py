@@ -396,9 +396,9 @@ async def test_a_kernel_of_another_server_is_refused(open_client):
 
 async def test_the_oldest_results_make_room_for_the_new_ones(open_client, stack, monkeypatch):
     client = await open_client("A")
-    monkeypatch.setattr(stack.store, "max_kernel_bytes", 250)
+    monkeypatch.setattr(stack.store, "max_kernel_bytes", 5000)
 
-    requests = [(await client.submit(("A", "print('x' * 100)")))[0] for _ in range(3)]
+    requests = [(await client.submit(("A", "print('x' * 3000)")))[0] for _ in range(3)]
     await client.ended(requests[2])
 
     results = ("documents", client.document_id, "results")
@@ -409,6 +409,49 @@ async def test_the_oldest_results_make_room_for_the_new_ones(open_client, stack,
     ]
     status, answer = await client.call("GET", *results, requests[0], ok=False)
     assert (status, answer["reason"], answer["cause"]) == (410, "result_expired", "kernel_limit")
+
+
+async def test_a_result_tells_whether_its_cell_ran_again(open_client, stack, monkeypatch):
+    client = await open_client("A", "B")
+    other = await open_client("A", path="other.ipynb", kernel_id=client.kernel_id)
+
+    async def latest(*request_ids, of=client):
+        answers = []
+        for request_id in request_ids:
+            path = ("documents", of.document_id, "results", request_id)
+            by_document = await of.call("GET", *path)
+            by_kernel = await of.result(request_id)
+            assert by_document["is_latest"] is by_kernel["is_latest"]
+            answers.append(by_kernel["is_latest"])
+        return answers
+
+    first, b, last = await client.submit(("A", "1"), ("B", "2"), ("A", gate("a")))
+    await client.ended(b)
+    await until(lambda: client.ran() == "a")
+    # The last one runs, and what it prints is that of the cell.
+    assert (await client.result(last))["is_latest"] is True
+    assert await latest(first, b) == [False, True]
+    # What waits, and is taken out, changes nothing.
+    (waits,) = await client.submit(("B", "3"))
+    assert (await client.result(waits))["is_latest"] is False
+    await client.remove(waits)
+    client.release()
+    await client.ended(last)
+    assert await latest(first, b, last, waits) == [False, True, True, False]
+
+    # A cell with the same id in another notebook is another cell.
+    (elsewhere,) = await other.submit(("A", "4"))
+    await other.ended(elsewhere)
+    assert await latest(last) == [True]
+    assert await latest(elsewhere, of=other) == [True]
+
+    # Once the last one is forgotten, nobody knows of those before it.
+    monkeypatch.setattr(stack.store, "max_kernel_bytes", 5000)
+    big = [(await client.submit((cell, "print('x' * 3000)")))[0] for cell in "AB"]
+    await client.ended(big[1])
+    assert await latest(big[1]) == [True]
+    assert not stack.is_latest(big[0])
+    assert not stack.is_latest(last)
 
 
 async def test_the_results_a_page_asks_for(open_client):

@@ -33,6 +33,7 @@ import { restoreKernelModelStatus } from './kernelStatus';
 import { LocalEdits } from './localEdits';
 import type { NotebookQueue } from './notebookQueue';
 import { NotebookView } from './notebookView';
+import { correctCellChanges } from './outputChanges';
 import { canStop, IFollowed, RunQueuePanel, selectedWaiting } from './panel';
 import { QueueEdits } from './queueEdits';
 import { QueueNotifier, QueueStatus, tellChange } from './queueStatus';
@@ -243,6 +244,7 @@ export const notebookQueueDisplay: JupyterFrontEndPlugin<void> = {
       let known = edits.get(queue);
       if (!known) {
         const { sharedModel } = panel.context.model;
+        correctCellChanges(sharedModel);
         known = new QueueEdits(queue, sharedModel, new LocalEdits(sharedModel));
         edits.set(queue, known);
         known.told.connect((_, { kind, outcome }) => tellChange(kind, outcome));

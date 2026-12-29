@@ -38,7 +38,7 @@ def make_store(tmp_path, clock):
     return _
 
 
-def keep(store, text="1", kernel="k", document="d"):
+def keep(store, text="1", kernel="k", document="d", **extra):
     request_id = str(uuid.uuid4())
     meta = {
         "request_id": request_id,
@@ -47,7 +47,9 @@ def keep(store, text="1", kernel="k", document="d"):
         "cell_id": "A",
         "state": "succeeded",
         "document_updated": False,
+        "started": store._now(),
         "ended": store._now(),
+        **extra,
     }
     store.keep(meta, json.dumps([{**OUTPUT, "text": text}]))
     return request_id
@@ -69,14 +71,39 @@ async def test_results_are_there_for_the_next_server(make_store, tmp_path):
     await after.close()
 
 
+async def test_the_latest_run_and_the_one_a_cell_shows(make_store, clock):
+    """One that never got to the kernel left the outputs of the one before."""
+    store = make_store()
+
+    def latest():
+        return [r["request_id"] for r in store.latest("d")]
+
+    # Kept by an older server.
+    old = keep(store)
+    assert latest() == [old]
+    clock.time += 1
+    shown = keep(store, delivered=True)
+    assert latest() == [shown]
+    clock.time += 1
+    lost = keep(store, state="lost", delivered=False)
+    assert sorted(latest()) == sorted([shown, lost])
+    clock.time += 1
+    again = keep(store, state="lost", delivered=False)
+    assert sorted(latest()) == sorted([shown, again])
+    clock.time += 1
+    last = keep(store, delivered=True)
+    assert latest() == [last]
+    await store.close()
+
+
 async def test_what_is_forgotten_says_why(make_store, clock, tmp_path):
     forgotten = []
-    store = make_store(max_kernel_bytes=250, max_total_bytes=400, on_forget=forgotten.append)
-    old = keep(store, "x" * 100)
+    store = make_store(max_kernel_bytes=2000, max_total_bytes=3000, on_forget=forgotten.append)
+    old = keep(store, "x" * 1000)
     clock.time += 1
-    second = keep(store, "x" * 100)
-    third = keep(store, "x" * 100, kernel="k2", document="d2")
-    fourth = keep(store, "x" * 100, kernel="k3")
+    second = keep(store, "x" * 1000)
+    third = keep(store, "x" * 1000, kernel="k2", document="d2")
+    fourth = keep(store, "x" * 1000, kernel="k3")
     assert forgotten == [old, second]
     await store.close()
 
@@ -163,3 +190,71 @@ async def test_without_a_document_nothing_is_written(make_store, tmp_path):
     await store.close()
     assert store.describe(request_id)["saved"] is False
     assert list((tmp_path / "results").iterdir()) == []
+
+
+async def test_the_same_results_are_kept_after_a_restart(make_store):
+    """The limits count what the files take, before and after."""
+    limits = {"max_kernel_bytes": 2000, "max_total_bytes": 3000}
+    store = make_store(**limits)
+    for i in range(30):
+        keep(store, "x" * (i % 7), kernel=f"k{i % 2}")
+    # One of them grew after it ended.
+    last = list(store._entries)[-1]
+    await store.patch(last, 0, {**OUTPUT, "text": "y" * 200})
+    await store.close()
+    kept = list(store._entries)
+    used = (store._total_bytes, store._kernel_bytes)
+    assert 0 < len(kept) < 30
+    assert store._total_bytes == sum(store._path(r).stat().st_size for r in kept)
+
+    after = make_store(**limits)
+
+    assert set(after._entries) == set(kept)
+    assert (after._total_bytes, after._kernel_bytes) == used
+    await after.close()
+
+
+async def test_the_list_of_what_was_forgotten_does_not_grow(make_store, tmp_path):
+    """Also when nothing in it is old."""
+    store = make_store(max_kernel_bytes=1, max_expired=2)
+    forgotten = [keep(store) for _ in range(20)]
+    store.clean()
+    await store.close()
+    lines = (tmp_path / "results" / "expired.jsonl").read_text().splitlines()
+    assert [json.loads(line)["request_id"] for line in lines] == forgotten[-2:]
+    assert [e["request_id"] for e in store.expired("d")] == forgotten[-2:]
+
+
+async def test_a_few_results_are_found_without_reading_them_all(make_store):
+    """However many there are, of this document or of others."""
+
+    class Counted(dict):
+        read = 0
+
+        def values(self):
+            for value in super().values():
+                Counted.read += 1
+                yield value
+
+        def items(self):
+            for item in super().items():
+                Counted.read += 1
+                yield item
+
+    store = make_store(max_kernel_bytes=60_000)
+    ids = [keep(store, document="d" if i % 50 == 0 else "other") for i in range(1000)]
+    assert store._expired
+    store._entries, store._expired = Counted(store._entries), Counted(store._expired)
+    known = [r for r in ids[::50] if r in store._entries]
+
+    found = store.of_document("d", ids[-60:] + ids[:60])
+    assert [r["request_id"] for r in found] == [r for r in known if r in ids[-60:]]
+    assert {e["request_id"] for e in store.expired("d", ids[:60])} == {ids[0], ids[50]}
+    assert store.of_document("other", [known[0]]) == []
+    assert Counted.read < 200
+    Counted.read = 0
+    assert [r["request_id"] for r in store.of_document("d")] == known
+    assert len(store.latest("d")) <= 1
+    keep(store)
+    assert Counted.read < 200
+    await store.close()

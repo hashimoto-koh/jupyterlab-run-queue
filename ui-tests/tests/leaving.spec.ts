@@ -171,9 +171,9 @@ test('cells that wait can be moved, and their notebook renamed', async ({
   await device.select(0);
   await device.command('notebook:delete-cell');
   await expect(device.page.locator('.jp-Notebook .jp-CodeCell')).toHaveCount(3);
-  const renamed = `${notebook.folder}/renamed.ipynb`;
+  const renamed = new TestNotebook(request, notebook.folder, 'renamed.ipynb');
   const response = await request.patch(`/api/contents/${notebook.path}`, {
-    data: { path: renamed }
+    data: { path: renamed.path }
   });
   expect(response.ok()).toBe(true);
 
@@ -182,12 +182,7 @@ test('cells that wait can be moved, and their notebook renamed', async ({
   await expect(device.output(1)).toContainText('out-B', POLL);
   await expect(marks(device)).toHaveCount(0);
   await expect
-    .poll(async () => {
-      const file = await request.get(`/api/contents/${renamed}`);
-      return (await file.json()).content.cells.map((cell: any) =>
-        cell.outputs.map((o: any) => [o.text].flat().join('')).join('')
-      );
-    }, POLL)
+    .poll(() => renamed.saved(), POLL)
     .toEqual(['out-C\n', 'out-B\n', 'out-D\n']);
   expect((await request.get(`/api/contents/${notebook.path}`)).ok()).toBe(
     false

@@ -7,7 +7,8 @@
 - Forked from `jupyter-server-nbmodel` 0.3.0 and renamed; see [UPSTREAM.md](UPSTREAM.md), and
   the README for what changes in an existing configuration.
 - `jupyter-server-fileid` is a dependency, so that a room follows its notebook when it is
-  renamed. The server log says when it is not enabled.
+  renamed. When it is not enabled, no cell is queued, and a message says how to enable it: another
+  notebook at the same path would get the outputs and the results.
 - The other extensions that execute cells are disabled in JupyterLab, or named together with the
   command that disables them. Beside an enabled `jupyter_server_nbmodel`, this extension stays
   inactive.
@@ -56,6 +57,40 @@
   notebook, and stays before the outputs that follow it.
 - With `outputRecovery`, the outputs of a running cell are not doubled when the shared notebook is only
   a little late: the page writes them once nothing has come for two seconds.
+- What the page sends about a kernel goes in the order the user asked, also between two notebooks that
+  share the kernel, and answers to an input too. Cells run after a _Stop_ whose fate is not known wait
+  until it is.
+- An answer that comes late does not bring back the outputs of an earlier run, nor those the user
+  cleared, in the notebooks whose outputs the page writes.
+- A cell keeps its outputs and number until the kernel was given it, also when that fails.
+- An input that could not be given to the kernel is asked again. What comes after one that may not have
+  arrived waits until that is known.
+- A result that comes late does not replace the outputs of a newer run of the cell that another page
+  asked for, nor is it lost when the next run of the cell fails before the kernel has it.
+- A page that was not connected while a cell ran again shows the new outputs. It showed none, and wrote
+  them a second time in the notebook, when the cell printed text before and after.
+- With `outputRecovery`, a page writes the outputs of a run only when the server says that it is the last
+  one of the cell, and nobody changed the cell since the page asked nor cleared it since the run started.
+  What several pages wrote, at the same time or while one was not connected, is there once in the end as
+  long as a page is open that saw the run. See the README for what is not covered.
+- Outputs that come before others, or are added to one that is not the last, show where they are. The
+  page had them in another order than the notebook, or did not show them.
+- A run that ended is not shown as running again, with what was cleared of it, when an older answer
+  about the queue comes last.
+- In a notebook that is not shared, a result is asked for again when the server cannot be reached or
+  fails, and one that comes late does not replace the outputs of the run that the page shows.
+- Cells that were queued are not said to be refused, nor one that was taken out to be still there, when
+  the server failed to say so, also when they end while the page asks. An edit of several cells is said
+  to be made only when all of them have it.
+- The results of the other cells come when the server fails to give some. One that it fails to give 10
+  times is left there, and the cell says so.
+- `max_operations` has to be at least 2.
+- A cell of a Loro notebook that ran before is shown as running, `[*]`, when it runs again.
+- A copy made while a cell runs does not say that its own cell runs.
+- After an interrupt, the cells behind do not run even if the reply of the kernel is lost.
+- A cell that is twice in one batch ends twice.
+- The server does not keep the code of the requests that ended, finds a few results among many without
+  going through them all, and applies the same limits to the results after a restart.
 - The `lab` extra no longer installs `jupyter-docprovider` and `jupyter-server-ydoc`, which only the
   Yjs backend needs: they are in the `yjs` extra.
 - The Loro snapshots and history are readable by their owner only.

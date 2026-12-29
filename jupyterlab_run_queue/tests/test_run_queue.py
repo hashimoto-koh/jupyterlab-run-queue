@@ -7,8 +7,10 @@
 import json
 
 import pytest
+from traitlets import TraitError
 
-from jupyterlab_run_queue.run_queue import Cell, KernelQueue, QueueError
+from jupyterlab_run_queue.extension import RunQueueApp
+from jupyterlab_run_queue.run_queue import Cell, KernelQueue, Limits, QueueError, Seen
 
 
 class Clock:
@@ -111,6 +113,44 @@ def test_an_operation_id_is_good_for_a_while(queue, clock):
     assert queue.operation("doc", batch_id) is None
 
 
+def test_a_request_tells_what_changed_it_last(queue, clock):
+    a, b, c, d = submit(queue, "a", "b", "c", "d")
+    names = {name: operation(queue, name) for name in ("edit", "again", "remove", "stop")}
+
+    def seen(*requests):
+        return [Seen(r.cell.cell_id, {r.request_id: r.version}) for r in requests]
+
+    def edit(name, code, *requests):
+        changes = [(s, code, None) for s in seen(*requests)]
+        queue.edit("doc", names[name], queue.generation, changes)
+
+    def told():
+        return [r.summary().get("changed_by") for r in (a, b, c, d)]
+
+    assert told() == [None] * 4
+    edit("edit", "x", a, b, c)
+    edit("again", "y", b)
+    queue.remove_cells("doc", names["remove"], queue.generation, seen(c))
+    assert told() == [names["edit"], names["again"], names["remove"], None]
+
+    # One that is refused is not named.
+    with pytest.raises(QueueError):
+        queue.edit(
+            "doc",
+            operation(queue, "late"),
+            queue.generation,
+            [(Seen("id-0", {a.request_id: 1}), "z", None)],
+        )
+    assert told()[0] == names["edit"]
+
+    queue.claim()
+    queue.stop_after_current("doc", names["stop"], queue.generation)
+    # Told of what ended too, and longer than the operation is known.
+    clock.now = 1000
+    assert queue.operation("doc", names["stop"]) is None
+    assert told() == [names["edit"], names["stop"], names["remove"], names["stop"]]
+
+
 def test_another_generation_changes_nothing(queue):
     submit(queue, "a")
     other = KernelQueue("kernel")
@@ -158,10 +198,11 @@ def test_stop_after_current_takes_out_what_is_not_claimed(queue, claimed, left):
         queue.finish(queue.claim(), "succeeded")
     queue.claim()
     stop = operation(queue, "stop")
+    waiting = [r.request_id for r in requests if r.cell.code in left]
 
     answer = queue.stop_after_current("doc", stop, queue.generation)
 
-    assert answer["removed"] == [r.request_id for r in requests if r.cell.code in left]
+    assert answer["removed"] == waiting
     assert queue.running is requests[claimed - 1]
     assert codes(queue) == ["X"]
 
@@ -203,13 +244,15 @@ def test_a_view_tells_nothing_of_the_other_documents(queue):
     submit(queue, "secret = 1", document="other")
     submit(queue, "\n  shown = 1\nnot_shown = 2")
     before = queue.view("doc")
-    queue.claim()
+    request = queue.claim()
 
     view = queue.view("doc")
 
     assert before["other_execution_active"] is False
     assert view["other_execution_active"] is True
     assert view["revision"] > before["revision"]
+    # By the clock that the start of a request is told by.
+    assert before["time"] <= request.started <= view["time"]
     assert [(r["state"], r["excerpt"], r["seq"]) for r in view["requests"]] == [
         ("queued", "shown = 1", 2)
     ]
@@ -221,13 +264,73 @@ def test_one_answer_is_taken_for_an_input(queue):
     submit(queue, "a")
     request = queue.claim()
     with pytest.raises(QueueError):
-        queue.take_input()
+        queue.input_expected()
 
     queue.pending_input.request_id = request.request_id
     queue.input_requested(request)
     assert request.state == "waiting_input"
-    assert queue.take_input() is request
+    # Asking changes nothing: only an input that was given does.
+    assert queue.input_expected() is queue.input_expected() is request
+    queue.input_given(request)
     assert request.state == "running"
     with pytest.raises(QueueError) as twice:
-        queue.take_input()
+        queue.input_expected()
     assert twice.value.status == 409
+
+
+def test_an_answer_that_has_no_room_is_not_made(queue):
+    """What it takes to remember an operation is known before it is done."""
+    batch_id = operation(queue, "batch")
+    first = queue.submit("doc", batch_id, queue.generation, [Cell("a", "1")])
+    queue.limits = Limits(operation_bytes=2 * queue._operation_bytes, reserved=0.25)
+    before = (codes(queue), queue.revision, queue._operation_bytes)
+
+    many = [Cell("b", f"{i}") for i in range(10)]
+    with pytest.raises(QueueError) as refused:
+        queue.submit("doc", operation(queue, "many"), queue.generation, many)
+
+    assert (refused.value.status, refused.value.reason) == (429, "too_many_operations")
+    assert (codes(queue), queue.revision, queue._operation_bytes) == before
+    assert queue.submit("doc", batch_id, queue.generation, [Cell("a", "1")]) == first
+    # The part kept for taking requests out is still there.
+    stopped = queue.stop_after_current("doc", operation(queue, "stop"), queue.generation)
+    assert len(stopped["removed"]) == 1
+
+
+def test_the_least_number_of_operations():
+    """One of them is for cells to be queued, one for taking them out."""
+    with pytest.raises(ValueError, match="at least 2"):
+        Limits(operations=1)
+    with pytest.raises(TraitError):
+        RunQueueApp(max_operations=1)
+    assert RunQueueApp(max_operations=2).max_operations == 2
+
+
+@pytest.mark.parametrize("operations", [2, 10, 100_000])
+def test_the_operations_that_fit(queue, operations):
+    queue.limits = Limits(operations=operations)
+    batch_id = operation(queue, "batch")
+    first = queue.submit("doc", batch_id, queue.generation, [Cell("a", "1")])
+    assert queue.submit("doc", batch_id, queue.generation, [Cell("a", "1")]) == first
+    stopped = queue.stop_after_current("doc", operation(queue, "stop"), queue.generation)
+    assert len(stopped["removed"]) == 1
+
+
+@pytest.mark.parametrize("how", ["ran", "removed", "skipped"])
+def test_a_request_that_ended_does_not_hold_its_code(queue, how):
+    code = "first = 1\n" + "#" * 100_000
+    a, b = submit(queue, code if how == "ran" else "a", code)
+    asked, stop = (a if how == "ran" else b), operation(queue, "stop")
+    described = {k: asked.result()[k] for k in ("code_digest", "excerpt", "cell_id")}
+
+    if how == "removed":
+        answer = queue.stop_after_current("doc", stop, queue.generation)
+        assert queue.stop_after_current("doc", stop, queue.generation) == answer
+    else:
+        queue.finish(queue.claim(), "failed")
+
+    assert asked.terminal
+    assert asked.cell.code == ""
+    assert {k: asked.result()[k] for k in described} == described
+    assert described["excerpt"] == "first = 1"
+    assert queue._code_bytes == sum(len(c) for c in codes(queue))

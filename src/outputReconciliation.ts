@@ -32,15 +32,12 @@ function displayedText(text: string): string {
   return shown.join('');
 }
 
-/**
- * Parse server outputs and apply JupyterLab's rules for the streams: those that
- * follow each other are one, and it shows what a terminal would.
- */
-export function normalizeServerOutputs(outputs: string | unknown[]): any[] {
+/** Parse server outputs and make one of the streams that follow each other. */
+function mergeStreams(outputs: string | unknown[]): any[] {
   const rawOutputs = (
     typeof outputs === 'string' ? JSON.parse(outputs) : outputs
   ) as any[];
-  const outputsOnce = rawOutputs.reduce<any[]>((merged, output) => {
+  return rawOutputs.reduce<any[]>((merged, output) => {
     const previous = merged[merged.length - 1];
     if (
       output.output_type === 'stream' &&
@@ -55,10 +52,19 @@ export function normalizeServerOutputs(outputs: string | unknown[]): any[] {
         : (output.text ?? '');
       previous.text = previousText + text;
     } else {
-      merged.push(output);
+      // What was given is not changed.
+      merged.push({ ...output });
     }
     return merged;
   }, []);
+}
+
+/**
+ * Parse server outputs and apply JupyterLab's rules for the streams: those that
+ * follow each other are one, and it shows what a terminal would.
+ */
+export function normalizeServerOutputs(outputs: string | unknown[]): any[] {
+  const outputsOnce = mergeStreams(outputs);
   for (const output of outputsOnce) {
     if (output.output_type === 'stream') {
       output.text = displayedText(streamText(output));
@@ -96,6 +102,27 @@ export function isOutputPrefix(prefix: any[], outputs: any[]): boolean {
       (index === prefix.length - 1 && isStreamPrefix(output, outputs[index]))
     );
   });
+}
+
+/**
+ * Whether a cell shows all the outputs of a run, and others beside them: that
+ * is what is left when several pages wrote in it, and it all comes together.
+ */
+export function isMixed(shown: any[], outputs: any[]): boolean {
+  return (
+    !JSONExt.deepEqual(shown, outputs) &&
+    shown.length > 0 &&
+    outputs.every(output =>
+      shown.some(
+        other =>
+          JSONExt.deepEqual(other, output) ||
+          (other.output_type === 'stream' &&
+            output.output_type === 'stream' &&
+            other.name === output.name &&
+            streamText(other).includes(streamText(output)))
+      )
+    )
+  );
 }
 
 /**
@@ -228,6 +255,8 @@ export function reconcileOutputSnapshot(
   } else {
     // Non-monotonic output changes (for example update_display_data) cannot be
     // represented as an append and still require authoritative replacement.
+    // One change, so that nobody sees the cell empty in between. JupyterLab
+    // follows it as `tellRemovedFirst` tells it.
     sharedCodeCell.setOutputs(serverOutputs);
   }
 }

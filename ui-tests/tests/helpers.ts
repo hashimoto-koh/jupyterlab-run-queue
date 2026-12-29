@@ -63,8 +63,8 @@ export class TestNotebook {
   }
 
   /** Let the cell that waits go on. */
-  async release(): Promise<void> {
-    await this.put(`${this.folder}/go`, {
+  async release(file = 'go'): Promise<void> {
+    await this.put(`${this.folder}/${file}`, {
       type: 'file',
       format: 'text',
       content: 'go'
@@ -86,6 +86,16 @@ export class TestNotebook {
     });
     expect(response.ok()).toBe(true);
     return other;
+  }
+
+  /** A copy of it in the same folder, as the file browser makes one. */
+  async copy(): Promise<TestNotebook> {
+    const response = await this.request.post(`/api/contents/${this.folder}`, {
+      data: { copy_from: this.path }
+    });
+    expect(response.ok()).toBe(true);
+    const { name } = await response.json();
+    return new TestNotebook(this.request, this.folder, name);
   }
 
   /** The marks, in the order the cells ran. */
@@ -117,18 +127,21 @@ export class TestNotebook {
 
   /** Its session on the server, undefined without a kernel. */
   async session(): Promise<any> {
-    const sessions = await (await this.request.get('/api/sessions')).json();
-    return sessions.find((session: any) =>
-      session.path.startsWith(`${this.folder}/`)
-    );
+    return (await this.sessions())[0];
   }
 
-  /** Close its kernel. */
+  /** Close the kernels of the notebooks in its folder. */
   async dispose(): Promise<void> {
-    const session = await this.session();
-    if (session) {
-      await this.request.delete(`/api/sessions/${session.id}`);
+    for (const { id } of await this.sessions()) {
+      await this.request.delete(`/api/sessions/${id}`);
     }
+  }
+
+  private async sessions(): Promise<any[]> {
+    const sessions = await (await this.request.get('/api/sessions')).json();
+    return sessions.filter((session: any) =>
+      session.path.startsWith(`${this.folder}/`)
+    );
   }
 
   private async put(path: string, data: object): Promise<void> {
@@ -304,6 +317,8 @@ export class Device {
   }
 
   async close(): Promise<void> {
+    // A test may still be answering a request in place of the server.
+    await this.page.unrouteAll({ behavior: 'ignoreErrors' });
     await this.context.close();
   }
 }

@@ -4,7 +4,13 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
-import { IRefused, NotebookQueue, Outcome } from '../notebookQueue';
+import {
+  IRefused,
+  matchRequests,
+  NotebookQueue,
+  Outcome,
+  seenCell
+} from '../notebookQueue';
 import { KernelSubmissionQueue } from '../submissionQueue';
 import { FakeServer, fakeSession, settle } from './fakeServer';
 
@@ -18,12 +24,12 @@ let session: any;
 let queue: NotebookQueue;
 let refused: IRefused[];
 
-function open(): NotebookQueue {
+function open(submissions = new KernelSubmissionQueue()): NotebookQueue {
   const opened = new NotebookQueue(
     MODEL,
     session,
     server.settings,
-    new KernelSubmissionQueue()
+    submissions
   );
   opened.refused.connect((_, args) => refused.push(args));
   return opened;
@@ -156,6 +162,86 @@ describe('sending', () => {
     expect(ended).toEqual(['succeeded']);
   });
 
+  it('does not refuse a batch that it could not look for', async () => {
+    let failing = true;
+    server.intercept = ({ method, path }, next) => {
+      if (method === 'POST' && failing) {
+        // It is there, and the server fails to say so.
+        next();
+        return { status: 500 };
+      }
+      return failing && /batches|results/.test(path) ? 'lost' : undefined;
+    };
+    const ended = run('A');
+    await settle(2000);
+    expect([ended, refused]).toEqual([[undefined], []]);
+    failing = false;
+    await settle(2000);
+    server.end('succeeded');
+    await settle(2000);
+    expect(ended).toEqual(['succeeded']);
+    expect(server.queued()).toEqual(['A']);
+  });
+
+  it.each([1, 2])(
+    'does not refuse a batch of which %s ended while it was looked for',
+    async count => {
+      // It is there; its answer cannot be had, and its id is not known any more.
+      let failing = true;
+      const seen: string[] = [];
+      server.intercept = async ({ method, path }, next) => {
+        if (method === 'POST' && path.endsWith('/batches')) {
+          const reply = next();
+          return failing ? { status: 500 } : reply;
+        }
+        if (path.includes('/batches/')) {
+          return { status: 404, body: { reason: 'unknown_operation' } };
+        }
+        const question = /(queue|results)$/.exec(path)?.[1];
+        if (question && failing && server.queued().length > 0) {
+          if (question === 'queue') {
+            // It takes longer on its way.
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+          // As the one that comes first sees them, and then they end.
+          const reply = JSON.parse(JSON.stringify(next()));
+          seen.push(question);
+          if (seen.length === 1) {
+            for (let i = 0; i < count; i++) {
+              server.end('succeeded');
+            }
+          }
+          return reply;
+        }
+        return next();
+      };
+      const ended = run('A', 'B');
+      await settle(2000);
+      expect(seen.slice(0, 2)).toEqual(['queue', 'results']);
+      failing = false;
+      while (server.active.length > 0) {
+        server.end('succeeded');
+      }
+      await settle(5000);
+      expect([ended, refused]).toEqual([['succeeded', 'succeeded'], []]);
+      expect(server.queued()).toEqual(['A', 'B']);
+    }
+  );
+
+  it('sends a batch again when it is not sure that the server has none', async () => {
+    let failures = 0;
+    server.intercept = ({ method, path }) => {
+      if (method === 'POST' && failures++ === 0) {
+        return { status: 500 };
+      }
+      return path.includes('/batches/') ? { status: 503 } : undefined;
+    };
+    const ended = run('A');
+    await settle(3000);
+    expect([ended, refused]).toEqual([[undefined], []]);
+    expect(server.queued()).toEqual(['A']);
+  });
+
   it('holds what comes next until the user gives up on a batch nobody knows', async () => {
     loseBatches(1, false);
     const first = run('A');
@@ -230,6 +316,361 @@ describe('sending', () => {
   });
 });
 
+/** Hold the answers of the server to some calls, until it is told to go on. */
+function hold(which: (call: { method: string; path: string }) => boolean) {
+  let go = (): void => undefined;
+  const held = new Promise<void>(resolve => (go = resolve));
+  server.intercept = async (call, next) => {
+    if (!which(call)) {
+      return next();
+    }
+    const reply = next();
+    await held;
+    return reply;
+  };
+  return () => go();
+}
+
+describe('the order of what the user does', () => {
+  const posts = (): string[] =>
+    server.calls
+      .filter(({ method }) => method === 'POST')
+      .map(({ path }) => path.split('/').pop()!);
+
+  it('an answer to an input does not overtake a stop', async () => {
+    run('A', 'B');
+    await settle(300);
+    Object.assign(server.active[0], { state: 'waiting_input', input_id: 'i1' });
+    await settle(2000);
+    const go = hold(({ path }) => path.endsWith('/queue'));
+    const stop = queue.stopAfterCurrent();
+    let answered = false;
+    void queue
+      .sendInput(queue.queue!.requests[0], 'secret')
+      .then(() => (answered = true));
+    await settle(2000);
+    expect(posts()).toEqual(['batches']);
+    expect(answered).toBe(false);
+
+    go();
+    await settle(300);
+    expect(posts()).toEqual(['batches', 'stop-after-current', 'input']);
+    expect(await stop).toEqual({ requests: ['r2'] });
+    expect(answered).toBe(true);
+    expect(server.calls.pop()!.path).not.toContain('secret');
+  });
+
+  describe('after the answer to an input is lost', () => {
+    let failed: unknown;
+    let late: (() => void) | undefined;
+    const taken = (): void => {
+      Object.assign(server.active[0], { state: 'running', input_id: null });
+    };
+    const answer = (value: string): Promise<void> =>
+      queue.sendInput(queue.queue!.requests[0], value);
+
+    beforeEach(async () => {
+      failed = late = undefined;
+      run('A');
+      await settle(300);
+      Object.assign(server.active[0], {
+        state: 'waiting_input',
+        input_id: 'i1'
+      });
+      await settle(2000);
+      server.intercept = ({ path }) => {
+        if (path.endsWith('/input') && !late) {
+          late = taken;
+          return 'lost';
+        }
+        return undefined;
+      };
+      answer('secret').catch(error => (failed = error));
+      run('B');
+      await settle(20_000);
+      expect(failed).toBeDefined();
+      expect(String(failed)).not.toContain('secret');
+      // The kernel may still get it.
+      expect(posts()).toEqual(['batches', 'input']);
+      expect(queue.troubled).toBe(true);
+      expect([queue.changing, queue.unsent]).toEqual([1, 1]);
+    });
+
+    it('what comes next is sent once the kernel has it', async () => {
+      late!();
+      await settle(35_000);
+      expect(posts()).toEqual(['batches', 'input', 'batches']);
+      expect([queue.changing, queue.unsent]).toEqual([0, 0]);
+      expect(queue.troubled).toBe(false);
+    });
+
+    it('the user can answer again, before what waits', async () => {
+      let answered = false;
+      void answer('again').then(() => (answered = true));
+      await settle(300);
+      expect(answered).toBe(true);
+      expect(posts()).toEqual(['batches', 'input', 'input', 'batches']);
+      const values = server.calls
+        .filter(({ path }) => path.endsWith('/input'))
+        .map(({ body }) => body.value);
+      expect(values).toEqual(['secret', 'again']);
+    });
+
+    it('an answer typed while the page finds out that none is needed ends', async () => {
+      let asked = false;
+      let last: any;
+      server.intercept = ({ path }) => {
+        if (path.endsWith('/input')) {
+          asked = true;
+          return { status: 500, body: { reason: 'input_not_sent' } };
+        }
+        if (path.endsWith('/queue') && asked && !last) {
+          // The first one got there after all.
+          taken();
+          last = 'typed';
+          answer('third').catch(error => (last = error.reason));
+        }
+        return undefined;
+      };
+      answer('again').catch(() => undefined);
+      await settle(35_000);
+      expect(last).toBe('no_pending_input');
+      expect(posts()).toEqual(['batches', 'input', 'input', 'batches']);
+    });
+
+    it('an answer typed while another is on its way ends', async () => {
+      let go = (): void => undefined;
+      const held = new Promise<void>(resolve => (go = resolve));
+      server.intercept = async ({ path }, next) => {
+        if (path.endsWith('/input')) {
+          await held;
+        }
+        return next();
+      };
+      const known: string[] = [];
+      // The notebook is open in two views.
+      for (const view of ['one', 'other']) {
+        void answer(view).then(
+          () => known.push(`${view}: given`),
+          ({ reason }) => known.push(`${view}: ${reason}`)
+        );
+        await settle(300);
+      }
+      go();
+      await settle(300);
+      expect(known).toEqual(['one: given', 'other: no_pending_input']);
+    });
+
+    it('a second answer that comes too late tells that the first was taken', async () => {
+      server.intercept = ({ path }) =>
+        path.endsWith('/input')
+          ? { status: 409, body: { reason: 'no_pending_input' } }
+          : undefined;
+      let refusedAgain: any;
+      answer('again').catch(error => (refusedAgain = error));
+      await settle(300);
+      expect(refusedAgain.reason).toBe('no_pending_input');
+      expect(posts()).toEqual(['batches', 'input', 'input', 'batches']);
+    });
+
+    it('a second answer that was not sent settles nothing', async () => {
+      server.intercept = ({ path }) =>
+        path.endsWith('/input')
+          ? { status: 500, body: { reason: 'input_not_sent' } }
+          : undefined;
+      let failedAgain = false;
+      answer('again').catch(() => (failedAgain = true));
+      await settle(20_000);
+      expect(failedAgain).toBe(true);
+      expect(posts()).toEqual(['batches', 'input', 'input']);
+    });
+
+    it('the user can give up on what waits', async () => {
+      queue.discardUnsent();
+      await settle(300);
+      expect(posts()).toEqual(['batches', 'input']);
+      expect([queue.changing, queue.unsent]).toEqual([0, 0]);
+    });
+  });
+
+  it('an answer the server says was not sent holds nothing', async () => {
+    run('A');
+    await settle(300);
+    Object.assign(server.active[0], { state: 'waiting_input', input_id: 'i1' });
+    await settle(2000);
+    server.intercept = ({ path }) =>
+      path.endsWith('/input')
+        ? { status: 500, body: { reason: 'input_not_sent' } }
+        : undefined;
+    queue.sendInput(queue.queue!.requests[0], 'secret').catch(() => undefined);
+    run('B');
+    await settle(300);
+    expect(posts()).toEqual(['batches', 'input', 'batches']);
+  });
+
+  it.each(['given up', 'closed', 'on another kernel'])(
+    'a change is not sent when it is %s while the queue is read',
+    async how => {
+      const submissions = new KernelSubmissionQueue();
+      queue.dispose();
+      const other = new NotebookQueue(
+        MODEL,
+        fakeSession(),
+        server.settings,
+        submissions
+      );
+      queue = open(submissions);
+      await settle(300);
+      run('A', 'B', 'C');
+      await settle(300);
+      let reads = 0;
+      let go = (): void => undefined;
+      const held = new Promise<void>(resolve => (go = resolve));
+      let stopping = true;
+      server.intercept = async ({ method, path }, next) => {
+        if (!stopping || method !== 'GET' || !path.endsWith('/queue')) {
+          return next();
+        }
+        if (++reads <= 2) {
+          return 'lost';
+        }
+        const reply = next();
+        await held;
+        return reply;
+      };
+      const changes = [
+        queue.stopAfterCurrent(),
+        queue.removeCells(['B']),
+        queue.remove('r2'),
+        queue.edit(now => [{ ...seenCell(now, 'B'), code: 'new', tags: [] }])
+      ];
+      await settle(3000);
+      expect(queue.troubled).toBe(true);
+      if (how === 'given up') {
+        queue.discardUnsent();
+      } else if (how === 'closed') {
+        queue.dispose();
+      } else {
+        session.session.kernel = { id: 'k2', status: 'idle' };
+        session.kernelChanged.emit({});
+      }
+      stopping = false;
+      go();
+      await settle(2000);
+      for (const change of changes) {
+        expect(await change).toHaveProperty('reason');
+      }
+      expect(server.changes()).toEqual([]);
+      // Nothing holds the other notebook.
+      const stop = other.stopAfterCurrent();
+      await settle(300);
+      expect(await stop).toEqual({ requests: ['r2', 'r3'] });
+      other.dispose();
+    }
+  );
+
+  it('is kept between two notebooks of a kernel', async () => {
+    queue.dispose();
+    const submissions = new KernelSubmissionQueue();
+    const [first, second] = [open(submissions), open(submissions)];
+    await settle(200);
+    const go = hold(({ path }) => path.endsWith('/batches'));
+    const ask = (from: NotebookQueue, id: string): void => {
+      queue = from;
+      run(id);
+    };
+    ask(first, 'A1');
+    await settle(300);
+    ask(first, 'A2');
+    ask(second, 'B1');
+    const stop = first.stopAfterCurrent();
+    ask(second, 'B2');
+    await settle(2000);
+    expect(server.queued()).toEqual(['A1']);
+
+    go();
+    await settle(1000);
+    expect(server.queued()).toEqual(['A1', 'A2', 'B1', 'B2']);
+    // B2 was asked for after it.
+    expect(await stop).toEqual({ requests: ['r2', 'r3'] });
+    first.dispose();
+  });
+
+  it.each(['closed', 'given up'])(
+    'a notebook that is %s does not hold the other one',
+    async how => {
+      queue.dispose();
+      const submissions = new KernelSubmissionQueue();
+      const [first, second] = [open(submissions), open(submissions)];
+      await settle(200);
+      loseBatches(Infinity, false);
+      queue = first;
+      const ended = run('A1');
+      const next = run('A2');
+      queue = second;
+      run('B1');
+      await settle(3000);
+      server.intercept = null;
+      if (how === 'closed') {
+        first.dispose();
+      } else {
+        first.discardUnsent();
+      }
+      await settle(1000);
+      expect(ended.concat(next)).toEqual(
+        how === 'closed'
+          ? ['refused: closed', 'refused: closed']
+          : ['refused: unconfirmed', 'refused: discarded']
+      );
+      expect(server.queued()).toEqual(['B1']);
+      first.dispose();
+    }
+  );
+});
+
+describe('a cell that is there twice in a batch', () => {
+  it('ends twice, each time as its request did', async () => {
+    const ended = run('A', 'B', 'A');
+    await settle(300);
+    server.end('succeeded');
+    server.end('failed');
+    server.end('cancelled', { started: null });
+    await settle(1000);
+    expect(ended).toEqual(['succeeded', 'failed', 'cancelled']);
+  });
+
+  it('is told apart by the order when only the requests are found', async () => {
+    loseBatches(1, true);
+    const ended = run('A', 'B', 'A');
+    await settle(100);
+    server.epoch = 'e2';
+    server.batches.clear();
+    // Some ended before they are looked for.
+    server.end('succeeded');
+    server.end('failed');
+    await settle(3000);
+    server.end('skipped', { started: null });
+    await settle(1000);
+    expect(ended).toEqual(['succeeded', 'failed', 'skipped']);
+  });
+
+  it('is not guessed at when a request is missing', () => {
+    const cells = ['A', 'B', 'A'].map(cell_id => ({ cell_id }));
+    const found = (...ids: [string, string, number][]) =>
+      matchRequests(
+        cells,
+        ids.map(([cell_id, request_id, seq]) => ({ cell_id, request_id, seq }))
+      );
+    expect(found(['A', 'r3', 3], ['A', 'r1', 1], ['B', 'r2', 2])).toEqual([
+      ...['r1', 'r2', 'r3']
+    ]);
+    // Both in the queue and in the results.
+    expect(found(['A', 'r3', 3], ['B', 'r2', 2], ['A', 'r3', 3])).toEqual([
+      ...[null, 'r2', null]
+    ]);
+  });
+});
+
 describe('restarts', () => {
   const restart = async (status = 'restarting'): Promise<void> => {
     session.isRestarting = true;
@@ -300,6 +741,46 @@ describe('restarts', () => {
     expect(server.queued()).toEqual(['A']);
   });
 
+  it('drops an answer that is older than one it had', async () => {
+    run('A');
+    await settle(500);
+    const ended = jest.fn();
+    queue.ended.connect(ended);
+    let reach = (): void => undefined;
+    let answer = (): void => undefined;
+    let reads = 0;
+    server.intercept = async ({ path }, next) => {
+      if (!path.endsWith('/queue')) {
+        return next();
+      }
+      reads += 1;
+      if (reads === 1) {
+        // This one is long on its way to the server,
+        await new Promise<void>(resolve => (reach = resolve));
+        return next();
+      }
+      // and the answer to the next one on its way back.
+      const reply = next();
+      await new Promise<void>(resolve => (answer = resolve));
+      return reply;
+    };
+    const first = queue['_read']();
+    const second = queue['_read']();
+    await settle(0);
+    expect(reads).toBe(2);
+    server.end('succeeded');
+    reach();
+    await first;
+    await settle(0);
+    expect(ended).toHaveBeenCalledTimes(1);
+    answer();
+    await second;
+    expect(queue.cells().get('A')?.active ?? null).toBeNull();
+    server.intercept = null;
+    await settle(5000);
+    expect(ended).toHaveBeenCalledTimes(1);
+  });
+
   it('drops an answer that is older than the restart', async () => {
     run('A');
     await settle(300);
@@ -355,6 +836,55 @@ describe('following', () => {
     expect(states).toEqual(['succeeded']);
     expect(queue.lastRun('A')!.state).toBe('succeeded');
     other.dispose();
+  });
+
+  it('asks again for how a request ended when the server fails', async () => {
+    const ended = run('A');
+    await settle(300);
+    let failures = 0;
+    server.intercept = ({ path }) =>
+      path.endsWith('/results') && failures++ < 3 ? { status: 500 } : undefined;
+    server.end('succeeded');
+    await settle(10_000);
+    expect(ended).toEqual(['succeeded']);
+  });
+
+  it.each([500, 502, 503, 504])(
+    'tells how the others ended while the server fails for some: %s',
+    async status => {
+      const ids = Array.from({ length: 51 }, (_, i) => `c${i}`);
+      const ended = run(...ids);
+      await settle(300);
+      let failures = 0;
+      server.intercept = ({ path, query }: any) => {
+        if (path.endsWith('/results') && query.includes('r1')) {
+          failures += 1;
+          return { status };
+        }
+        return undefined;
+      };
+      ids.forEach(() => server.end('succeeded'));
+      await settle(1500);
+      expect(ended[50]).toBe('succeeded');
+      expect(ended[0]).toBeUndefined();
+      await settle(120_000);
+      expect(failures).toBe(10);
+      expect(ended[0]).toBe('refused: unconfirmed');
+    }
+  );
+
+  it('tells how the others ended when no answer comes about some', async () => {
+    const ids = Array.from({ length: 51 }, (_, i) => `c${i}`);
+    const ended = run(...ids);
+    await settle(300);
+    server.intercept = ({ path, query }: any) =>
+      path.endsWith('/results') && query.includes('r1') ? 'lost' : undefined;
+    ids.forEach(() => server.end('succeeded'));
+    await settle(10_000);
+    expect(ended[50]).toBe('succeeded');
+    server.intercept = null;
+    await settle(10_000);
+    expect(ended[0]).toBe('succeeded');
   });
 
   it('does not take a cancelled request for the last execution', async () => {

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import typing as t
 import uuid
@@ -25,6 +24,7 @@ from jupyterlab_run_queue.actions import (
 )
 from jupyterlab_run_queue.displays import DisplayRegistry, ExecutionDisplays
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.models import InputDescription
 from jupyterlab_run_queue.resolver import BACKEND_YJS, YJS_ROOM_PREFIX
 from jupyterlab_run_queue.result_store import ResultStore
 from jupyterlab_run_queue.run_queue import (
@@ -135,8 +135,10 @@ class ExecutionStack:
         self.__displays: dict[str, DisplayRegistry] = {}
         # Kernel id -> writes the input that was given into the running cell.
         self.__echo: dict[str, t.Callable[[str], None]] = {}
-        # Document and cell -> its last execution, whatever the kernel.
+        # Document and cell -> its last execution, whatever the kernel, until its
+        # result is forgotten; and the same the other way round.
         self.__latest: dict[tuple[str, str], str] = {}
+        self.__cell_of: dict[str, tuple[str, str]] = {}
         self.__watcher: asyncio.Task | None = None
         # Cache kernel clients
         self.__kernel_clients: dict[str, t.Any] = {}
@@ -394,9 +396,15 @@ class ExecutionStack:
             ):
                 raise _DocumentMovedError
             await self._check_kernel(queue)
+            # The next thing done. If it fails, nobody knows how far it went.
             request.sent = True
+
+        def on_sent() -> None:
+            queue.deliver(request)
             if cell is not None:
+                self.__cell_of.pop(self.__latest.get(cell, ""), None)
                 self.__latest[cell] = request.request_id
+                self.__cell_of[request.request_id] = cell
 
         cell = (
             (request.document_id, request.cell.cell_id)
@@ -405,7 +413,7 @@ class ExecutionStack:
         )
 
         def is_latest() -> bool:
-            return cell is None or self.__latest.get(cell) == request.request_id
+            return cell is None or self.is_latest(request.request_id)
 
         def stdin_hook(msg: dict) -> None:
             _stdin_hook(kernel_id, request.request_id, queue.pending_input, msg)
@@ -430,6 +438,7 @@ class ExecutionStack:
                     execute_reply_timeout=self.__execute_reply_timeout,
                     document_timeout=self.__document_timeout,
                     before_send=before_send,
+                    on_sent=on_sent,
                     is_latest=is_latest,
                     displays=displays,
                 )
@@ -438,8 +447,6 @@ class ExecutionStack:
                 displays.finish()
                 request.document_updated = progress.get("document_updated")
                 request.execution_count = progress.get("execution_count")
-                if cell is not None and is_latest():
-                    self.__latest.pop(cell, None)
 
         try:
             reply = await execute()
@@ -478,8 +485,9 @@ class ExecutionStack:
             detail = "The kernel did not say that the outputs were over; some may be missing."
         if reply["status"] is None:
             # It ended without an error to be seen: the ones behind it did
-            # nothing wrong, and run.
-            queue.finish(request, LOST, detail)
+            # nothing wrong, and run. After an interrupt they do not, though
+            # the cell may have caught it: that is what the reply would say.
+            queue.finish(request, LOST, detail, stop=request.interrupted)
         elif reply["status"] == "ok":
             queue.finish(request, SUCCEEDED, detail)
         else:
@@ -537,15 +545,31 @@ class ExecutionStack:
 
     def _forget(self, request_id: str) -> None:
         self.__requests.pop(request_id, None)
+        cell = self.__cell_of.pop(request_id, None)
+        if cell is not None:
+            del self.__latest[cell]
+
+    def is_latest(self, request_id: str) -> bool:
+        """Whether its cell was not run again since, for sure.
+
+        False too when that is not known: of what ran before the server was
+        started, and of a cell whose last result was forgotten.
+        """
+        return request_id in self.__cell_of
 
     def request(self, request_id: str) -> Request | None:
         """A request that is queued, running or ended; reading it changes nothing."""
         return self.__requests.get(request_id)
 
-    def is_active(self, request_id: str) -> bool:
-        """Whether a request waits or runs."""
+    def is_active(self, request_id: str, document_id: str) -> bool:
+        """Whether a request waits or runs, for all that is known in this notebook."""
         request = self.__requests.get(request_id)
-        return request is not None and not request.terminal
+        return (
+            request is not None
+            and not request.terminal
+            # The older routes may not say which notebook it is.
+            and request.document_id in (None, document_id)
+        )
 
     def describe(self, request: Request) -> dict[str, t.Any]:
         """Everything but the outputs."""
@@ -631,29 +655,39 @@ class ExecutionStack:
         """Send input ``value`` to the kernel ``kernel_id``, which asked for one.
 
         Raises:
-            QueueError: it did not ask for this one, or it was answered already.
+            QueueError: it did not ask for this one, or it was answered
+                already; or the value was not sent, and it still waits.
         """
-        client = self.__kernel_clients.get(kernel_id)
         queue = self.queue(kernel_id)
-        waiting = queue.pending_input.content
-        # Taken before anything is awaited: a second answer finds nothing.
-        queue.take_input(document_id, request_id, input_id)
-
-        # only send stdin reply if there *was not* another request
-        # or execution finished while we were reading.
-        stdin_ready = client.stdin_channel.msg_ready()
-        shell_ready = client.shell_channel.msg_ready()
-        if inspect.isawaitable(stdin_ready):
-            stdin_ready = await stdin_ready
-        if inspect.isawaitable(shell_ready):
-            shell_ready = await shell_ready
-        if not (stdin_ready or shell_ready):
-            # A page of the older route writes this itself.
-            if request_id is not None and waiting is not None and kernel_id in self.__echo:
-                asked = waiting.input_request
-                shown = HIDDEN_INPUT if asked.password else value
-                self.__echo[kernel_id](f"{asked.prompt} {shown}\n")
+        request = queue.input_expected(document_id, request_id, input_id)
+        this_one = (request.document_id, request.request_id, request.input_id)
+        try:
+            client = self.__kernel_clients[kernel_id]
+            # A message nobody read yet: the cell is over, or asks for another input.
+            answered = [
+                await ensure_async(channel.msg_ready())
+                for channel in (client.stdin_channel, client.shell_channel)
+            ]
+            # Nothing is awaited from here on: of two answers, the second finds
+            # that nothing is asked. So does one that comes after an interrupt.
+            queue.input_expected(*this_one)
+            if any(answered) or client is not self.__kernel_clients.get(kernel_id):
+                raise QueueError(409, "no_pending_input", "The kernel waits for nothing any more.")
+            asked = t.cast(InputDescription, queue.pending_input.content).input_request
             client.input(value)
+        except QueueError:
+            raise
+        except Exception as error:
+            # Its message, and where it was raised, may tell the value.
+            get_logger().error("An input was not sent: %s", type(error).__name__)
+            raise QueueError(
+                500, "input_not_sent", "The kernel was not given the input: answer again."
+            ) from None
+        queue.input_given(request)
+        # A page of the older route writes this itself.
+        if request_id is not None and kernel_id in self.__echo:
+            shown = HIDDEN_INPUT if asked.password else value
+            self.__echo[kernel_id](f"{asked.prompt} {shown}\n")
 
     async def get(self, kernel_id: str, uid: str) -> dict[str, t.Any]:
         """Describe the request ``uid``: its result, its pending input or its progress.
@@ -707,8 +741,5 @@ class ExecutionStack:
 
     def pending(self, kernel_id: str) -> list[dict[str, t.Any]]:
         """Describe the active requests."""
-        return [
-            self._progress(r)
-            for r in self.__requests.values()
-            if r.kernel_id == kernel_id and not r.terminal
-        ]
+        entry = self.__queues.get(kernel_id)
+        return [self._progress(r) for r in entry[0].requests()] if entry is not None else []

@@ -62,6 +62,61 @@ test('a cell that waits keeps what it shows, and says that it waits', async ({
   await Promise.all([device.close(), other.close()]);
 });
 
+test('a cell that runs again is shown as running, on every page', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({ A: old(gate('A')) });
+  const devices = [
+    await Device.open(browser, notebook),
+    await Device.open(browser, notebook)
+  ];
+  for (const [index, gateFile] of ['go', 'go2', 'go3'].entries()) {
+    await devices[index % 2].setSource(
+      0,
+      gate('A').replace("'go'", `'${gateFile}'`)
+    );
+    await devices[index % 2].runAll();
+    await expect.poll(() => notebook.ran(), POLL).toBe('A'.repeat(index + 1));
+    for (const device of devices) {
+      await expect(device.prompt(0)).toHaveText('[*]:', POLL);
+      await expect(device.output(0)).toHaveText(/^\s*out-A\s*$/, POLL);
+      await expect(device.prompt(0)).toHaveText('[*]:');
+    }
+    await notebook.release(gateFile);
+    for (const device of devices) {
+      await expect(device.prompt(0)).toHaveText(`[${index + 1}]:`, POLL);
+    }
+  }
+  await Promise.all(devices.map(device => device.close()));
+});
+
+test('a copy made while a cell runs does not run it', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({ A: gate('A') });
+  const device = await Device.open(browser, notebook);
+  await device.runAll();
+  const marked = async (of: TestNotebook): Promise<boolean> =>
+    JSON.stringify(await of.cells()).includes('requestId');
+  await expect.poll(() => marked(notebook), POLL).toBe(true);
+  const copy = await notebook.copy();
+  expect(await marked(copy)).toBe(true);
+
+  const other = await Device.open(browser, copy);
+  await expect.poll(() => marked(copy), POLL).toBe(false);
+  await expect(other.status(0)).toHaveCount(0);
+  await expect(other.prompt(0)).toHaveText('[ ]:');
+  await expect(device.prompt(0)).toHaveText('[*]:');
+  expect(await marked(notebook)).toBe(true);
+  await notebook.release();
+  await expect(device.prompt(0)).toHaveText('[1]:', POLL);
+  await expect(other.output(0)).not.toContainText('end-A');
+  expect(await notebook.ran()).toBe('A');
+  await Promise.all([device.close(), other.close()]);
+});
+
 test('a failure stops what waits, and leaves it as it was', async ({
   browser,
   notebook
@@ -217,6 +272,45 @@ test('a cell edited before the pages are closed keeps the edit and its outputs',
   await expect(other.output(0)).toContainText('end-A');
   expect(await notebook.ran()).toBe('AB');
   await other.close();
+});
+
+test('what comes after an input waits until the kernel has it', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({
+    A: "name = input('Name?')\nprint(name[::-1])",
+    B: mark('B')
+  });
+  let lose = true;
+  const values: string[] = [];
+  const device = await Device.open(browser, notebook, page =>
+    page.route(INPUT, async route => {
+      values.push(route.request().postDataJSON().value);
+      await (lose ? route.abort() : route.continue());
+    })
+  );
+  await device.select(0);
+  await device.command('notebook:run-cell');
+  await expect(device.input(0)).toBeVisible(POLL);
+  await device.input(0).fill('Ada');
+  await device.input(0).press('Enter');
+  // Nobody knows whether it got there: the user is asked again.
+  await expect.poll(() => values, POLL).toEqual(['Ada']);
+  await expect(device.input(0)).toHaveValue('', POLL);
+  await device.select(1);
+  await device.command('notebook:run-cell');
+  await device.page.waitForTimeout(3000);
+  await expect(device.status(1)).toHaveText('Sending…');
+  expect(values).toEqual(['Ada']);
+
+  lose = false;
+  await device.input(0).fill('Eve');
+  await device.input(0).press('Enter');
+  await expect(device.output(0)).toContainText('evE', POLL);
+  await expect.poll(() => notebook.ran(), POLL).toBe('B');
+  expect(values).toEqual(['Ada', 'Eve']);
+  await device.close();
 });
 
 test('an input is asked on every page, taken once, and never logged', async ({

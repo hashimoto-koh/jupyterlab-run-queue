@@ -65,6 +65,10 @@ class QueueError(Exception):
         self.details = details
 
 
+#: One for cells to be queued, one for taking them out.
+MIN_OPERATIONS = 2
+
+
 @dataclass(frozen=True)
 class Limits:
     """What a queue takes before it refuses more."""
@@ -77,6 +81,10 @@ class Limits:
     operation_bytes: int = 32 * 1024 * 1024
     #: Of the operations, those kept for taking requests out.
     reserved: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.operations < MIN_OPERATIONS:
+            raise ValueError(f"The operations have to be at least {MIN_OPERATIONS}.")
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,24 @@ class Cell:
         """Compared with the source a page shows, to tell that it changed."""
         return hashlib.sha256(self.code.encode("utf-8")).hexdigest()
 
+    @functools.cached_property
+    def excerpt(self) -> str:
+        """The start of the first line that is not empty."""
+        lines = (line.strip() for line in self.code.splitlines())
+        return next((line for line in lines if line), "")[:EXCERPT_LENGTH]
+
+    @functools.cached_property
+    def size(self) -> int:
+        """The bytes of its code."""
+        return len(self.code.encode("utf-8"))
+
+    def without_code(self) -> Cell:
+        """What is said of the cell once it ran, without its code."""
+        cell = replace(self, code="")
+        # Where the properties keep what they computed.
+        vars(cell).update(digest=self.digest, excerpt=self.excerpt)
+        return cell
+
 
 @dataclass(eq=False)
 class Request:
@@ -103,6 +129,7 @@ class Request:
     generation: str
     #: Its rank among all the requests the kernel queue accepted.
     seq: int
+    #: Its code is not kept once the request ended.
     cell: Cell
     #: The document it belongs to; requests without one are not related.
     document_id: str | None = None
@@ -112,13 +139,23 @@ class Request:
     state: str = QUEUED
     #: Counts the edits of its code while it waits.
     version: int = 1
+    #: The last operation that edited it or took it out. The operation is not known
+    #: for as long: a client that got no answer finds out here that it was done.
+    changed_by: str | None = None
     #: Why it ended so, when its state does not say.
     detail: str | None = None
     #: The outputs while it runs; the store has them once it ended.
     outputs: list[t.Any] = field(default_factory=list)
     execution_count: int | None = None
+    #: How often its code cleared its outputs.
+    clears: int = 0
+    #: How often that took outputs out of the notebook: a page that saw them go
+    #: more often knows that a user cleared them.
+    emptied: int = 0
     #: Whether the kernel may have received it.
     sent: bool = False
+    #: Whether it was given to the kernel. What its cell showed is gone then, not before.
+    delivered: bool = False
     #: Whether the kernel was interrupted while it ran.
     interrupted: bool = False
     #: Whether outputs may be missing: the kernel did not say they were over.
@@ -137,17 +174,19 @@ class Request:
 
     def summary(self) -> dict[str, t.Any]:
         """What a list shows: neither the outputs nor the whole code."""
-        first = next((line.strip() for line in self.cell.code.splitlines() if line.strip()), "")
         return {
             "request_id": self.request_id,
             "batch_id": self.batch_id,
             "cell_id": self.cell.cell_id,
             "seq": self.seq,
             "version": self.version,
+            # A queue may be long, and few of it are changed.
+            **({"changed_by": self.changed_by} if self.changed_by else {}),
             "state": self.state,
+            "delivered": self.delivered,
             "input_id": self.input_id,
             "code_digest": self.cell.digest[:SHORT_DIGEST],
-            "excerpt": first[:EXCERPT_LENGTH],
+            "excerpt": self.cell.excerpt,
         }
 
     def result(self) -> dict[str, t.Any]:
@@ -159,6 +198,8 @@ class Request:
             "document_id": self.document_id,
             "detail": self.detail,
             "execution_count": self.execution_count,
+            "clears": self.clears,
+            "emptied": self.emptied,
             "document_updated": self.document_updated,
             "outputs_incomplete": self.outputs_incomplete,
             "code_digest": self.cell.digest,
@@ -244,6 +285,8 @@ class KernelQueue:
             "epoch": epoch,
             "epoch_expires_in": remaining,
             "revision": self.revision,
+            # Compared with when a request started.
+            "time": time.time(),
             "other_execution_active": (
                 self.running is not None and self.running.document_id != document_id
             ),
@@ -278,14 +321,19 @@ class KernelQueue:
         operation_id: str,
         generation: str,
         content: t.Any,
-        do: t.Callable[[], dict[str, t.Any]],
+        prepare: t.Callable[[], tuple[dict[str, t.Any], t.Callable[[], t.Any]]],
         *,
         reserved: bool = False,
     ) -> dict[str, t.Any]:
         """Do an operation, or answer as it was answered if it was done.
 
-        `operation_id` is ``<epoch>.<what the client made up>``. A `reserved`
-        operation takes requests out: it is done when others are refused.
+        `operation_id` is ``<epoch>.<what the client made up>``. `prepare`
+        changes nothing: it returns the answer, and what does the operation. So
+        one whose answer has no room is refused before it is done.
+
+        A `reserved` operation takes requests out: it is done when others are
+        refused, and its answer may go past the limit. It is no longer than
+        the queue, and the next ones are refused.
         """
         self.check_generation(generation)
         self._current_epoch()
@@ -300,10 +348,12 @@ class KernelQueue:
                     409, "operation_id_reused", "The operation id names another operation."
                 )
             return done[key].answer
-        share = 1 if reserved else 1 - self.limits.reserved
+        answer, do = prepare()
+        size = len(digest) + len(operation_id) + len(json.dumps(answer))
+        share, more = (1.0, 1) if reserved else (1 - self.limits.reserved, size)
         if (
-            self._operation_count >= self.limits.operations * share
-            or self._operation_bytes >= self.limits.operation_bytes * share
+            self._operation_count + 1 > self.limits.operations * share
+            or self._operation_bytes + more > self.limits.operation_bytes * share
         ):
             raise QueueError(
                 429,
@@ -312,8 +362,7 @@ class KernelQueue:
                 # When the first of them are not any more.
                 retry_after=max(0.0, min(self._epochs.values()) - self._clock()),
             )
-        answer = do()
-        size = len(digest) + len(operation_id) + len(json.dumps(answer))
+        do()
         done[key] = _Operation(digest, answer, size)
         self._operation_count += 1
         self._operation_bytes += size
@@ -343,12 +392,13 @@ class KernelQueue:
     ) -> dict[str, t.Any]:
         """Queue every cell, in order, or none."""
 
-        def do() -> dict[str, t.Any]:
+        def prepare() -> tuple[dict[str, t.Any], t.Callable[[], None]]:
             self._check_room(cells)
             requests = [
-                self.add(cell, document_id=document_id, batch_id=batch_id) for cell in cells
+                self._request(cell, rank, document_id=document_id, batch_id=batch_id)
+                for rank, cell in enumerate(cells, 1)
             ]
-            return {
+            answer = {
                 "kernel_id": self.kernel_id,
                 "document_id": document_id,
                 "generation": self.generation,
@@ -359,16 +409,17 @@ class KernelQueue:
                     for r in requests
                 ],
             }
+            return answer, lambda: self._queue(requests)
 
         content = [
             "batch",
             [[cell.cell_id, cell.code, sorted(cell.tags), cell.record_timing] for cell in cells],
         ]
-        return self._once(document_id, batch_id, generation, content, do)
+        return self._once(document_id, batch_id, generation, content, prepare)
 
     def _check_room(self, cells: t.Sequence[Cell], replaced: int = 0) -> None:
         """Refuse what would make the queue too long."""
-        code_bytes = sum(len(cell.code.encode("utf-8")) for cell in cells)
+        code_bytes = sum(cell.size for cell in cells)
         count = len(self.requests()) + (0 if replaced else len(cells))
         if (
             count > self.limits.requests
@@ -387,21 +438,28 @@ class KernelQueue:
     ) -> Request:
         """Queue one request at the end."""
         self._check_room([cell])
-        self._code_bytes += len(cell.code.encode("utf-8"))
-        self._seq += 1
-        self.revision += 1
-        request = Request(
+        request = self._request(
+            cell, 1, document_id=document_id, batch_id=batch_id, document_path=document_path
+        )
+        self._queue([request])
+        return request
+
+    def _request(self, cell: Cell, rank: int, **where: t.Any) -> Request:
+        """A request that would be queued, the `rank`-th from now."""
+        return Request(
             request_id=str(uuid.uuid4()),
             kernel_id=self.kernel_id,
             generation=self.generation,
-            seq=self._seq,
+            seq=self._seq + rank,
             cell=cell,
-            document_id=document_id,
-            batch_id=batch_id,
-            document_path=document_path,
+            **where,
         )
-        self._queued.append(request)
-        return request
+
+    def _queue(self, requests: t.Sequence[Request]) -> None:
+        self._queued.extend(requests)
+        self._code_bytes += sum(request.cell.size for request in requests)
+        self._seq += len(requests)
+        self.revision += 1
 
     def claim(self) -> Request | None:
         """Take the next request to run it. From here on it cannot be removed."""
@@ -416,6 +474,11 @@ class KernelQueue:
         self.revision += 1
         return request
 
+    def deliver(self, request: Request) -> None:
+        """The kernel was given the request."""
+        request.delivered = True
+        self.revision += 1
+
     def input_requested(self, request: Request) -> None:
         """The kernel asks for an input, described by `pending_input`."""
         if self.running is request:
@@ -423,10 +486,13 @@ class KernelQueue:
             request.input_id = uuid.uuid4().hex
             self.revision += 1
 
-    def take_input(
-        self, document_id: str | None = None, request_id: str | None = None, input_id: str = ""
+    def input_expected(
+        self,
+        document_id: str | None = None,
+        request_id: str | None = None,
+        input_id: str | None = "",
     ) -> Request:
-        """Answer the pending input: only one answer gets here.
+        """The request that waits for this input.
 
         A client names the input it answers; the older route cannot.
         """
@@ -440,11 +506,14 @@ class KernelQueue:
             )
         ):
             raise QueueError(409, "no_pending_input", "The kernel does not wait for this input.")
-        self.pending_input.clear()
-        self.running.state = RUNNING
-        self.running.input_id = None
-        self.revision += 1
         return self.running
+
+    def input_given(self, request: Request) -> None:
+        """The kernel was given the input: another answer finds nothing to answer."""
+        self.pending_input.clear()
+        request.state = RUNNING
+        request.input_id = None
+        self.revision += 1
 
     def finish(
         self,
@@ -500,13 +569,25 @@ class KernelQueue:
     ) -> dict[str, t.Any]:
         """Take every queued request of a document out. The running one goes on."""
 
-        def do() -> dict[str, t.Any]:
-            removed = self._remove(
-                lambda r: r.document_id == document_id, CANCELLED, "Stop after current."
-            )
-            return self._answer(document_id, operation_id, removed=[r.request_id for r in removed])
+        def prepare() -> tuple[dict[str, t.Any], t.Callable[[], t.Any]]:
+            requests = [r for r in self._queued if r.document_id == document_id]
+            return self._removal(document_id, operation_id, requests, "Stop after current.")
 
-        return self._once(document_id, operation_id, generation, ["stop"], do, reserved=True)
+        return self._once(document_id, operation_id, generation, ["stop"], prepare, reserved=True)
+
+    def _removal(
+        self, document_id: str, operation_id: str, requests: t.Sequence[Request], detail: str
+    ) -> tuple[dict[str, t.Any], t.Callable[[], t.Any]]:
+        """The answer to an operation that takes requests out, and what does it."""
+        ids = [r.request_id for r in requests]
+        which = frozenset(ids)
+
+        def do() -> None:
+            for request in requests:
+                request.changed_by = operation_id
+            self._remove(lambda r: r.request_id in which, CANCELLED, detail)
+
+        return self._answer(document_id, operation_id, removed=ids), do
 
     def edit(
         self,
@@ -520,7 +601,7 @@ class KernelQueue:
         Every waiting request of a cell takes its new code.
         """
 
-        def do() -> dict[str, t.Any]:
+        def prepare() -> tuple[dict[str, t.Any], t.Callable[[], None]]:
             changes = [
                 (
                     request,
@@ -533,36 +614,34 @@ class KernelQueue:
                 for seen, code, tags in edits
                 for request in self._as_seen(document_id, seen)
             ]
-            before = sum(len(request.cell.code.encode("utf-8")) for request, _ in changes)
+            before = sum(request.cell.size for request, _ in changes)
             self._check_room([cell for _, cell in changes], before)
-            for request, cell in changes:
-                self._code_bytes += len(cell.code.encode("utf-8"))
-                self._code_bytes -= len(request.cell.code.encode("utf-8"))
-                request.cell = cell
-                request.version += 1
-            self.revision += 1
-            return self._answer(
-                document_id,
-                operation_id,
-                edited=[{"request_id": r.request_id, "version": r.version} for r, _ in changes],
-            )
+
+            def do() -> None:
+                for request, cell in changes:
+                    self._code_bytes += cell.size - request.cell.size
+                    request.cell = cell
+                    request.version += 1
+                    request.changed_by = operation_id
+                self.revision += 1
+
+            edited = [{"request_id": r.request_id, "version": r.version + 1} for r, _ in changes]
+            return self._answer(document_id, operation_id, edited=edited), do
 
         content = ["edit", [[s.cell_id, dict(s.versions), code, tags] for s, code, tags in edits]]
-        return self._once(document_id, operation_id, generation, content, do)
+        return self._once(document_id, operation_id, generation, content, prepare)
 
     def remove_cells(
         self, document_id: str, operation_id: str, generation: str, cells: t.Sequence[Seen]
     ) -> dict[str, t.Any]:
         """Take every waiting request of the cells out: all of them or none."""
 
-        def do() -> dict[str, t.Any]:
+        def prepare() -> tuple[dict[str, t.Any], t.Callable[[], t.Any]]:
             requests = [r for seen in cells for r in self._as_seen(document_id, seen)]
-            ids = {r.request_id for r in requests}
-            self._remove(lambda r: r.request_id in ids, CANCELLED, "Removed with its cell.")
-            return self._answer(document_id, operation_id, removed=[r.request_id for r in requests])
+            return self._removal(document_id, operation_id, requests, "Removed with its cell.")
 
         content = ["remove", [[seen.cell_id, dict(seen.versions)] for seen in cells]]
-        return self._once(document_id, operation_id, generation, content, do, reserved=True)
+        return self._once(document_id, operation_id, generation, content, prepare, reserved=True)
 
     def _as_seen(self, document_id: str, seen: Seen) -> list[Request]:
         """The waiting requests of a cell, if they are those the client saw."""
@@ -612,7 +691,9 @@ class KernelQueue:
         return removed
 
     def _end(self, request: Request, state: str, detail: str | None) -> None:
-        self._code_bytes -= len(request.cell.code.encode("utf-8"))
+        self._code_bytes -= request.cell.size
+        # The request is known as long as its result is: for days.
+        request.cell = request.cell.without_code()
         request.state = state
         request.input_id = None
         request.detail = detail

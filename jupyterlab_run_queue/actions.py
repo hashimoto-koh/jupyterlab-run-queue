@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import typing as t
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -113,7 +113,7 @@ class _StreamState:
     #: ``clear_output(wait=True)``: what is shown goes when the next output comes.
     clear_next: bool = False
     #: Called when the outputs of the execution are cleared.
-    on_clear: t.Callable[[], None] | None = None
+    on_clear: t.Callable[[bool], None] | None = None
 
     def reset(self, name: str = "", text: str = "") -> None:
         self.name = name
@@ -301,10 +301,11 @@ def _clear_outputs(
     outputs.clear()
     stream_state.reset()
     stream_state.clear_next = False
+    emptied = cell is not None and cell.output_count() > 0
     if cell is not None:
         cell.clear_outputs()
     if stream_state.on_clear is not None:
-        stream_state.on_clear()
+        stream_state.on_clear(emptied)
 
 
 def _stdin_hook(kernel_id: str, request_id: str, pending_input: PendingInput, msg: dict) -> None:
@@ -359,6 +360,7 @@ async def _execute_interactive(
     output_hook: t.Callable[[dict], t.Awaitable[None] | None],
     stdin_hook: t.Callable[[dict], None] | None,
     execute_reply_timeout: float | None,
+    on_sent: t.Callable[[], None] = lambda: None,
 ) -> dict[str, t.Any]:
     """Execute a snippet, and wait for both its reply and the end of its outputs.
 
@@ -381,6 +383,8 @@ async def _execute_interactive(
     loop = asyncio.get_running_loop()
     timeout = execute_reply_timeout or None
     message_id = client.execute(snippet, allow_stdin=stdin_hook is not None, stop_on_error=False)
+    # Before anything is read of what it does.
+    on_sent()
     last_output = 0.0
 
     async def messages(get_message: t.Callable[[], t.Any]) -> t.AsyncIterator[dict]:
@@ -445,6 +449,16 @@ async def _execute_interactive(
         await asyncio.gather(*readers, return_exceptions=True)
 
 
+def _emit(**data: t.Any) -> None:
+    """Emit an event of an execution, which goes on whatever its listeners do."""
+    try:
+        event_logger.emit(
+            schema_id="https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1", data=data
+        )
+    except Exception as error:
+        get_logger().warning("An execution event was not emitted: %s", type(error).__name__)
+
+
 class _GuardedCell:
     """The cell of an execution, for as long as the execution may write into it.
 
@@ -470,8 +484,11 @@ class _GuardedCell:
         if self._lost or (self._is_latest is not None and not self._is_latest()):
             self._lost = True
             return default
+        return self._attempt(getattr(self._handle, method), default, *args)
+
+    def _attempt(self, do: t.Callable[..., t.Any], default: t.Any, *args: t.Any) -> t.Any:
         try:
-            return getattr(self._handle, method)(*args)
+            return do(*args)
         except Exception as error:
             self._lost = True
             get_logger().warning(
@@ -481,8 +498,12 @@ class _GuardedCell:
 
     @contextmanager
     def transaction(self) -> t.Iterator[None]:
-        with self._handle.transaction():
+        stack = ExitStack()
+        self._attempt(lambda: stack.enter_context(self._handle.transaction()), None)
+        try:
             yield
+        finally:
+            self._attempt(stack.close, None)
 
     def clear_outputs(self) -> None:
         self._do("clear_outputs", None)
@@ -534,6 +555,7 @@ async def _execute_snippet(
     execute_reply_timeout: float | None = None,
     document_timeout: float | None = None,
     before_send: t.Callable[[], t.Awaitable[None]] | None = None,
+    on_sent: t.Callable[[], None] = lambda: None,
     is_latest: t.Callable[[], bool] | None = None,
     displays: ExecutionDisplays | None = None,
 ) -> dict[str, t.Any]:
@@ -549,8 +571,10 @@ async def _execute_snippet(
         execute_reply_timeout: Seconds to wait for the execute reply once the
             kernel is idle; ``None`` or ``0`` waits forever.
         document_timeout: Seconds to wait for the document of the cell
-        before_send: Awaited once everything is ready, just before the cell is
-            cleared and the code sent. What it raises stops the execution there.
+        before_send: Awaited once everything is ready, just before the code is
+            sent. What it raises stops the execution there.
+        on_sent: Called once the kernel was given the code, just before the
+            cell is cleared. Until then the cell keeps what it shows.
         is_latest: Whether no newer execution of the cell has started
         displays: Where the outputs with a display id are, to update them
     Returns:
@@ -572,6 +596,7 @@ async def _execute_snippet(
             stdin_hook,
             progress,
             execute_reply_timeout,
+            on_sent,
             displays,
         )
     finally:
@@ -587,11 +612,28 @@ async def _execute_in_cell(
     stdin_hook: t.Callable[[dict], None] | None,
     progress: dict[str, t.Any] | None,
     execute_reply_timeout: float | None,
+    on_sent: t.Callable[[], None] = lambda: None,
     displays: ExecutionDisplays | None = None,
 ) -> dict[str, t.Any]:
     """Execute a snippet, writing what it does into `cell` when there is one."""
     time_info = {}
-    if cell is not None:
+    if progress is None:
+        progress = {}
+    # Keep the same list throughout execution so every output hook is
+    # immediately visible to request polling without copying kernel
+    # messages or waiting for the final execute reply.
+    outputs = progress.setdefault("outputs", [])
+    state = _StreamState()
+
+    def start() -> None:
+        """The kernel has the code: what the cell showed is gone."""
+        on_sent()
+        progress["document_updated"] = cell is not None
+        if displays is not None:
+            displays.start(outputs, cell)
+            state.on_clear = displays.clear
+        if cell is None:
+            return
         execution_start_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         # Reset cell
         with cell.transaction():
@@ -614,27 +656,13 @@ async def _execute_in_cell(
                 # for compatibility with jupyterlab-execute-time also set:
                 time_info["iopub.execute_input"] = execution_start_time
                 cell.set_metadata("execution", time_info)
-        # Emit cell execution start event
-        event_logger.emit(
-            schema_id="https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1",
-            data={
-                "event_type": "execution_start",
-                "cell_id": metadata["cell_id"],
-                "document_id": metadata.get("document_id") or cell.document_id,
-                "timestamp": execution_start_time,
-            },
+        _emit(
+            event_type="execution_start",
+            cell_id=metadata["cell_id"],
+            document_id=metadata.get("document_id") or cell.document_id,
+            timestamp=execution_start_time,
         )
-    if progress is None:
-        progress = {}
-    # Keep the same list throughout execution so every output hook is
-    # immediately visible to request polling without copying kernel
-    # messages or waiting for the final execute reply.
-    outputs = progress.setdefault("outputs", [])
-    progress["document_updated"] = cell is not None
-    state = _StreamState()
-    if displays is not None:
-        displays.start(outputs, cell)
-        state.on_clear = displays.clear
+
     # What the user typed shows as in JupyterLab, written by who writes the rest.
     progress["echo"] = lambda text: _output_hook(
         outputs,
@@ -671,6 +699,7 @@ async def _execute_in_cell(
             output_hook,
             stdin_hook if client.allow_stdin else None,
             execute_reply_timeout,
+            start,
         )
     except ExecuteReplyTimeoutError as error:
         # The cell is over. Whether it failed shows in its outputs; that it
@@ -685,7 +714,7 @@ async def _execute_in_cell(
         }
     except BaseException:
         # Lost, or given up on: do not leave the cell shown as running.
-        if cell is not None:
+        if progress.get("document_updated"):
             with cell.transaction():
                 cell.set_execution_state("idle")
                 cell.delete_metadata(EXECUTION_METADATA)
@@ -704,17 +733,13 @@ async def _execute_in_cell(
                     time_info["execution_failed"] = execution_end_time
                 cell.set_metadata("execution", time_info)
         progress["document_updated"] = cell.written
-        # Emit cell execution end event
-        event_logger.emit(
-            schema_id="https://events.jupyter.org/jupyterlab_run_queue/cell_execution/v1",
-            data={
-                "event_type": "execution_end",
-                "cell_id": metadata["cell_id"],
-                "document_id": metadata.get("document_id") or cell.document_id,
-                "success": reply_content["status"] == "ok",
-                "kernel_error": _get_error(outputs),
-                "timestamp": execution_end_time,
-            },
+        _emit(
+            event_type="execution_end",
+            cell_id=metadata["cell_id"],
+            document_id=metadata.get("document_id") or cell.document_id,
+            success=reply_content["status"] == "ok",
+            kernel_error=_get_error(outputs),
+            timestamp=execution_end_time,
         )
     # One line per execution, always: which document received the outputs and
     # how many the kernel emitted. This is the line to look for when a cell

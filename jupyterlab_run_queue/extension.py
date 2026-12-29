@@ -28,7 +28,7 @@ from jupyterlab_run_queue.log import get_logger
 from jupyterlab_run_queue.queue_handlers import queue_routes
 from jupyterlab_run_queue.resolver import BACKEND_LORO, BACKENDS
 from jupyterlab_run_queue.result_store import ResultStore
-from jupyterlab_run_queue.run_queue import Limits
+from jupyterlab_run_queue.run_queue import MIN_OPERATIONS, Limits
 
 RTC_EXTENSIONAPP_NAME = "jupyter_server_ydoc"
 
@@ -157,10 +157,12 @@ class RunQueueApp(ExtensionApp):
 
     max_operations = Int(
         100_000,
+        min=MIN_OPERATIONS,
         config=True,
         help=(
             "Operations remembered for each kernel during `epoch_lifetime`. More are refused "
-            "until the first ones are not remembered any more."
+            "until the first ones are not remembered any more. A tenth is kept for taking "
+            "cells out, and at least one: 2 is the least."
         ),
     )
 

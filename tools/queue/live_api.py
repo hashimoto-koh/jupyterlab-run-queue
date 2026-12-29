@@ -392,7 +392,8 @@ def scenario_images(s, rounds=12, count=10, size=1_000_000):
         t = time.perf_counter()
         done = nb.ended(nb.submit(("A", code))[0])
         times.append(time.perf_counter() - t)
-        assert (done["state"], len(done["outputs"])) == ("succeeded", count)
+        about = {k: v for k, v in done.items() if k != "outputs"}
+        assert (done["state"], len(done["outputs"])) == ("succeeded", count), about
         last = done["outputs"][-1]["data"]["image/png"]
         until("saved", lambda last=last: saved_image(s, nb.path) == last, 30)
         rss.append(s.rss()["VmRSS"] * 1024)

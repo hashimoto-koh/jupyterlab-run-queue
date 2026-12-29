@@ -6,7 +6,7 @@
 
 import { LoroNotebook } from '@datalayer/nbmodel/jupyter';
 import { LocalEdits } from '../localEdits';
-import { ChangeOutcome, NotebookQueue } from '../notebookQueue';
+import { ChangeOutcome, NotebookQueue, seenCell } from '../notebookQueue';
 import { IChangeTold, QueueEdits } from '../queueEdits';
 import { KernelSubmissionQueue } from '../submissionQueue';
 import { FakeServer, fakeSession, settle } from './fakeServer';
@@ -365,15 +365,265 @@ describe('a change the user asks for', () => {
     expect(server.changes()).toEqual([]);
   });
 
-  it('is given up when nobody can tell if it was made', async () => {
-    server.intercept = ({ path }) =>
-      path.endsWith('current') ? 'lost' : undefined;
-    const stop = outcomeOf(queue.stopAfterCurrent());
-    await settle(200);
-    server.epoch = 'e2';
-    server.intercept = null;
-    expect(await stop).toMatchObject({ reason: 'unconfirmed' });
-    expect(server.waiting()).toHaveLength(2);
+  /** Lose a change, and let its id be too old; then the server says nothing for a while. */
+  const outlive = (path: RegExp, received: boolean): (() => void) => {
+    let away = false;
+    server.intercept = (call, next) => {
+      if (path.test(call.path) && !away) {
+        away = true;
+        if (received) {
+          next();
+        }
+        server.epoch = 'e2';
+        server.operations.clear();
+        return 'lost';
+      }
+      return away && call.method === 'GET' ? 'lost' : undefined;
+    };
+    return () => {
+      server.intercept = null;
+    };
+  };
+  const ran = (): string[] => server.submitted().flat().slice(3);
+
+  it.each([true, false])(
+    'what is run after a stop waits until its fate is known (received: %s)',
+    async received => {
+      const back = outlive(/current$/, received);
+      let outcome: ChangeOutcome | undefined;
+      void queue.stopAfterCurrent().then(value => (outcome = value));
+      run('B');
+      await settle(20_000);
+      expect(ran()).toEqual([]);
+      expect(queue.troubled).toBe(true);
+      expect([queue.changing, queue.unsent]).toEqual([1, 1]);
+
+      back();
+      await settle(35_000);
+      expect(outcome).toEqual(
+        received ? { requests: ['r2', 'r3'] } : { reason: 'late' }
+      );
+      expect(ran()).toEqual(['code B']);
+      // The stop is not made anew: it would take out what came since.
+      expect(server.waiting()).toEqual(
+        received ? ['B: code B'] : ['B: code B', 'C: code C', 'B: code B']
+      );
+    }
+  );
+
+  it.each<[string, boolean, object]>([
+    ['stop', true, { requests: ['r2', 'r3'] }],
+    ['stop', false, { reason: 'late' }],
+    ['remove', true, { requests: ['r2'] }],
+    ['remove', false, { reason: 'late' }],
+    ['edit', true, { requests: ['r2'] }],
+    ['edit', false, { reason: 'late' }]
+  ])(
+    'the queue tells whether it was made when its id is too old: %s, %s',
+    async (kind, received, expected) => {
+      let change: Promise<ChangeOutcome>;
+      const back = outlive(/current$|remove$|queued$/, received);
+      if (kind === 'stop') {
+        change = queue.stopAfterCurrent();
+      } else if (kind === 'remove') {
+        change = queue.removeCells(['B']);
+      } else {
+        change = queue.edit(now => [
+          { ...seenCell(now, 'B'), code: 'new', tags: [] }
+        ]);
+      }
+      await settle(300);
+      back();
+      expect(await outcomeOf(change)).toEqual(expected);
+      expect(server.waiting()).toEqual(
+        !received
+          ? ['B: code B', 'C: code C']
+          : kind === 'stop'
+            ? []
+            : kind === 'remove'
+              ? ['C: code C']
+              : ['B: new', 'C: code C']
+      );
+    }
+  );
+
+  /** Edit B and C, and hear of it only once the id is too old. */
+  const editBoth = async (
+    received: boolean,
+    meanwhile: () => void
+  ): Promise<ChangeOutcome | undefined> => {
+    const back = outlive(/queued$/, received);
+    let outcome: ChangeOutcome | undefined;
+    void queue
+      .edit(now =>
+        ['B', 'C'].map(id => ({ ...seenCell(now, id), code: 'new', tags: [] }))
+      )
+      .then(value => (outcome = value));
+    await settle(300);
+    meanwhile();
+    back();
+    await settle(40_000);
+    return outcome;
+  };
+
+  it.each<[string, boolean, () => void, object | undefined]>([
+    [
+      'all are given another code, one of them the same',
+      false,
+      () => {
+        server.edit('B', 'new');
+        server.edit('C', 'other');
+      },
+      { reason: 'changed' }
+    ],
+    [
+      'one is given the same code, and nothing is known of the other',
+      false,
+      () => {
+        server.edit('B', 'new');
+        server.end('cancelled', { started: null }, 2);
+        server.ended.pop();
+      },
+      undefined
+    ],
+    [
+      'one is given the same code, and the other waits as it was',
+      false,
+      () => server.edit('B', 'new'),
+      { reason: 'late' }
+    ],
+    [
+      'one is given another code after it was made',
+      true,
+      () => server.edit('C', 'other'),
+      { requests: ['r2', 'r3'] }
+    ],
+    [
+      'nothing is known of one after it was made',
+      true,
+      () => {
+        server.end('cancelled', { started: null }, 2);
+        server.ended.pop();
+      },
+      { requests: ['r2', 'r3'] }
+    ]
+  ])(
+    'an edit of two cells is made for both or for none: %s',
+    async (_, received, meanwhile, expected) => {
+      expect(await editBoth(received, meanwhile)).toEqual(expected);
+      expect(queue.changing).toBe(expected ? 0 : 1);
+    }
+  );
+
+  it('is not taken for made because another page did the same', async () => {
+    // The first one is slow. Asked again, the server fails.
+    let slow: (() => void) | undefined;
+    let failing = true;
+    server.intercept = ({ path }, next) => {
+      if (/operations/.test(path)) {
+        return failing ? { status: 500 } : undefined;
+      }
+      if (!/current$/.test(path)) {
+        return undefined;
+      }
+      if (!slow) {
+        slow = () => void next();
+        return 'lost';
+      }
+      return failing ? { status: 500 } : undefined;
+    };
+    let outcome: ChangeOutcome | undefined;
+    void queue.stopAfterCurrent().then(value => (outcome = value));
+    await settle(100);
+    for (const state of ['r2', 'r3']) {
+      server.end(
+        'cancelled',
+        { started: null },
+        server.active.findIndex(r => r.request_id === state)
+      );
+    }
+    run('B');
+    await settle(20_000);
+    expect(ran()).toEqual([]);
+    expect(outcome).toBeUndefined();
+    expect(queue.troubled).toBe(true);
+
+    failing = false;
+    await settle(35_000);
+    expect(outcome).toEqual({ requests: [] });
+    expect(ran()).toEqual(['code B']);
+    slow!();
+    expect(server.waiting()).toEqual(['B: code B']);
+  });
+
+  it('that the server failed to answer is looked up', async () => {
+    server.intercept = ({ path }, next) => {
+      if (/current$/.test(path)) {
+        next();
+        return { status: 500 };
+      }
+      return undefined;
+    };
+    const stop = queue.stopAfterCurrent();
+    await settle(300);
+    expect(await outcomeOf(stop)).toEqual({ requests: ['r2', 'r3'] });
+    expect(server.changes()).toHaveLength(1);
+  });
+
+  it('so is taking out one request, which has no id of its own', async () => {
+    server.intercept = ({ method }, next) => {
+      if (method === 'DELETE') {
+        next();
+        return { status: 500 };
+      }
+      return undefined;
+    };
+    const removed = queue.remove('r2');
+    expect(await outcomeOf(removed)).toEqual({ requests: ['r2'] });
+    expect(server.changes()).toHaveLength(1);
+  });
+
+  it.each(['stop', 'remove', 'edit'])(
+    'nobody knows whether it was made once its requests are forgotten: %s',
+    async kind => {
+      const back = outlive(/current$|remove$|queued$/, false);
+      let outcome: ChangeOutcome | undefined;
+      const change =
+        kind === 'stop'
+          ? queue.stopAfterCurrent()
+          : kind === 'remove'
+            ? queue.removeCells(['B'])
+            : queue.edit(now => [
+                { ...seenCell(now, 'B'), code: 'new', tags: [] }
+              ]);
+      void change.then(value => (outcome = value));
+      run('B');
+      await settle(100);
+      // They run, and their results are not kept. Something else waits.
+      server.active = [{ ...server.active[0], request_id: 'x1', cell_id: 'Z' }];
+      server.ended = [];
+      back();
+      await settle(65_000);
+      expect(outcome).toBeUndefined();
+      expect(ran()).toEqual([]);
+      expect(queue.troubled).toBe(true);
+
+      queue.discardUnsent();
+      expect(await outcomeOf(change)).toEqual({ reason: 'unconfirmed' });
+      expect(ran()).toEqual([]);
+      expect([queue.changing, queue.unsent]).toEqual([0, 0]);
+    }
+  );
+
+  it('the user can give up on a change while the server is away', async () => {
+    outlive(/current$/, false);
+    const stop = queue.stopAfterCurrent();
+    run('B');
+    await settle(5000);
+    queue.discardUnsent();
+    expect(await outcomeOf(stop)).toEqual({ reason: 'unconfirmed' });
+    expect(ran()).toEqual([]);
+    expect([queue.changing, queue.unsent]).toEqual([0, 0]);
   });
 });
 

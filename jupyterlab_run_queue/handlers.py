@@ -114,6 +114,7 @@ class ExecuteHandler(QueueAPIHandler):
         if path and (document_id is None or self._documents.path_of(document_id) is None):
             document_id = self._documents.id_of(path) or document_id
         if document_id is not None:
+            self._documents.require_lasting(document_id)
             if await self._documents.has_sessions(kernel_id) and not await self._documents.runs_on(
                 document_id, kernel_id
             ):
@@ -280,9 +281,7 @@ def _read_user_settings() -> dict:
     except ValueError:
         pass
     try:
-        without_comments = re.sub(
-            r"//[^\n]*|/\*.*?\*/", "", raw, flags=re.DOTALL
-        )
+        without_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", raw, flags=re.DOTALL)
         parsed = json.loads(without_comments)
         return parsed if isinstance(parsed, dict) else {}
     except ValueError:
@@ -314,9 +313,7 @@ class OutputRecoverySettingHandler(ExtensionHandlerMixin, APIHandler):
             raise tornado.web.HTTPError(
                 HTTPStatus.BAD_REQUEST, reason="Body must be JSON."
             ) from error
-        if not isinstance(body, dict) or not isinstance(
-            body.get(OUTPUT_RECOVERY_KEY), bool
-        ):
+        if not isinstance(body, dict) or not isinstance(body.get(OUTPUT_RECOVERY_KEY), bool):
             raise tornado.web.HTTPError(
                 HTTPStatus.BAD_REQUEST,
                 reason=f"Body must carry a boolean {OUTPUT_RECOVERY_KEY!r}.",

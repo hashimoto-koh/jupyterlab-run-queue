@@ -68,6 +68,36 @@ test('a page that lost the network shows what happened meanwhile', async ({
   await Promise.all([device.close(), other.close()]);
 });
 
+test('a cell that ran again meanwhile shows its outputs, once', async ({
+  browser,
+  notebook
+}) => {
+  // What was printed before goes, and the new text comes, in one change.
+  const again =
+    'import os\nn = int(open("n").read()) + 1 if os.path.exists("n") else 1\n' +
+    'with open("n", "w") as f: _ = f.write(str(n))\nprint(f"run-{n}")';
+  await notebook.create({ A: again });
+  const device = await Device.open(browser, notebook);
+  const other = await Device.open(browser, notebook);
+  await device.runAll();
+  await expect(device.output(0)).toHaveText('run-1', POLL);
+  await expect(other.output(0)).toHaveText('run-1', POLL);
+
+  await device.disconnect();
+  await other.runAll();
+  await expect(other.output(0)).toHaveText('run-2', POLL);
+  await expect(device.output(0)).toHaveText('run-1');
+  await device.reconnect();
+
+  await expect(device.output(0)).toHaveText('run-2', { timeout: 40_000 });
+  // The page that is back writes nothing in the notebook on its own.
+  await device.page.waitForTimeout(2000);
+  await expect(device.output(0)).toHaveText('run-2');
+  await expect(other.output(0)).toHaveText('run-2');
+  await expect.poll(() => notebook.saved(), POLL).toEqual(['run-2\n']);
+  await Promise.all([device.close(), other.close()]);
+});
+
 test('a lost answer does not run the cell twice', async ({
   browser,
   notebook

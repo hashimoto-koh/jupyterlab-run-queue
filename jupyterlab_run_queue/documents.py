@@ -12,6 +12,7 @@ from jupyter_core.utils import ensure_async
 
 from jupyterlab_run_queue.loro_service import path_room_id, room_id_path
 from jupyterlab_run_queue.resolver import YJS_ROOM_PREFIX
+from jupyterlab_run_queue.run_queue import QueueError
 
 
 class Documents:
@@ -35,6 +36,27 @@ class Documents:
     def normalize(document_id: str) -> str:
         """The id without what the Yjs collaboration adds to name a room."""
         return document_id.removeprefix(YJS_ROOM_PREFIX)
+
+    @staticmethod
+    def is_lasting(document_id: str) -> bool:
+        """Whether an id stays with its notebook.
+
+        One made from a path does not: it is also that of the next notebook at
+        the path, which would get the outputs and the results of this one.
+        """
+        return room_id_path(document_id) is None
+
+    @classmethod
+    def require_lasting(cls, document_id: str) -> None:
+        """Refuse to queue cells whose outputs may go to another notebook."""
+        if not cls.is_lasting(document_id):
+            raise QueueError(
+                409,
+                "no_file_id",
+                "The server cannot tell this notebook from another one put in its place. Run "
+                "`jupyter server extension enable jupyter_server_fileid`, restart the server and "
+                "reload the page.",
+            )
 
     def path_of(self, document_id: str) -> str | None:
         """The path of the notebook an id names, None if it names none."""

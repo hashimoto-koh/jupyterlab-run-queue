@@ -8,7 +8,7 @@ import { ServerConnection } from '@jupyterlab/services';
 import { Signal } from '@lumino/signaling';
 import { codeDigest } from '../digest';
 
-type Reply = { status: number; body?: any };
+export type Reply = { status: number; body?: any };
 type Intercept = (
   call: { method: string; path: string; body: any },
   /** Let the server do it, and see its answer. */
@@ -32,6 +32,8 @@ export class FakeServer {
   batches = new Map<string, any>();
   calls: { method: string; path: string; body: any }[] = [];
   expired: any[] = [];
+  /** The last request that ran in each cell. */
+  latest = new Map<string, string>();
   otherActive = false;
   /** The changes of what waits that were made, by their operation ids. */
   operations = new Map<string, any>();
@@ -57,8 +59,8 @@ export class FakeServer {
       execution_count: 1,
       document_updated: true,
       outputs_incomplete: false,
-      started: this.ended.length + 1,
-      ended: this.ended.length + 2,
+      started: request.started ?? this._now(),
+      ended: this._now(),
       outputs: [],
       ...extra
     });
@@ -102,12 +104,13 @@ export class FakeServer {
   }
 
   /** Give what waits of a cell another code, as any page may. */
-  edit(cellId: string, code: string): void {
+  edit(cellId: string, code: string, operationId = 'another'): void {
     for (const request of this.active) {
       if (request.cell_id === cellId && request.state === 'queued') {
         request.excerpt = code;
         request.code_digest = codeDigest(code).slice(0, 16);
         request.version += 1;
+        request.changed_by = operationId;
       }
     }
     this._revision += 1;
@@ -119,9 +122,25 @@ export class FakeServer {
     );
   }
 
+  /** The clock of the server: every look at it is later than the one before. */
+  private _now(): number {
+    return (this._time += 1);
+  }
+
+  /** What the answer about one request says. */
+  private _described(request: any): any {
+    return {
+      ...request,
+      is_latest: this.latest.get(request.cell_id) === request.request_id
+    };
+  }
+
   private _start(): void {
-    if (this.active[0]?.state === 'queued') {
-      this.active[0].state = 'running';
+    const [first] = this.active;
+    if (first?.state === 'queued') {
+      first.state = 'running';
+      first.started = this._now();
+      this.latest.set(first.cell_id, first.request_id);
     }
     this._revision += 1;
   }
@@ -134,6 +153,8 @@ export class FakeServer {
     const call = {
       method,
       path: decodeURIComponent(url.pathname.replace('/base/api/', '')),
+      /** The requests that are named, if any. */
+      query: url.searchParams.getAll('request_id'),
       body: text ? JSON.parse(text) : undefined
     };
     this.calls.push(call);
@@ -162,8 +183,10 @@ export class FakeServer {
           generation: this.generation,
           epoch: this.epoch,
           revision: this._revision,
+          time: this._now(),
           other_execution_active: this.otherActive,
-          requests: this.active
+          // As it is now, however long the answer takes.
+          requests: this.active.map(request => ({ ...request }))
         }
       };
     }
@@ -198,6 +221,12 @@ export class FakeServer {
     if (kind === 'queued' || kind === 'stop-after-current') {
       return this._change(method, id, body, refuse);
     }
+    if (kind === 'operations') {
+      const known = this.operations.get(id);
+      return known
+        ? { status: 200, body: known }
+        : refuse(404, 'unknown_operation');
+    }
     if (kind === 'batches') {
       const known = this.batches.get(id);
       return known
@@ -220,7 +249,7 @@ export class FakeServer {
         r => r.request_id === wanted
       );
       return result
-        ? { status: 200, body: result }
+        ? { status: 200, body: this._described(result) }
         : refuse(404, 'unknown_request');
     }
     if (path.endsWith('/input')) {
@@ -238,7 +267,11 @@ export class FakeServer {
     const take = (which: (request: any) => boolean): string[] => {
       const taken = this.active.filter(r => r.state === 'queued' && which(r));
       taken.forEach(r =>
-        this.end('cancelled', { started: null }, this.active.indexOf(r))
+        this.end(
+          'cancelled',
+          { started: null, changed_by: body?.operation_id ?? null },
+          this.active.indexOf(r)
+        )
       );
       return taken.map(r => r.request_id);
     };
@@ -272,7 +305,9 @@ export class FakeServer {
     }
     let answer: any;
     if (method === 'PATCH') {
-      body.cells.forEach((cell: any) => this.edit(cell.cell_id, cell.code));
+      body.cells.forEach((cell: any) =>
+        this.edit(cell.cell_id, cell.code, body.operation_id)
+      );
       answer = { edited: body.cells.flatMap((cell: any) => cell.requests) };
     } else {
       const ids = body.cells?.map((cell: any) => cell.cell_id);
@@ -283,6 +318,7 @@ export class FakeServer {
   }
 
   private _ids = 0;
+  private _time = 0;
   private _revision = 0;
 }
 

@@ -9,11 +9,13 @@ import json
 import os
 import signal
 import uuid
+from contextlib import contextmanager
 
 import pytest
 
 from jupyterlab_run_queue import execution_stack
 from jupyterlab_run_queue.event_logger import event_logger
+from jupyterlab_run_queue.loro_service import LoroCellHandle, path_room_id
 from jupyterlab_run_queue.tests.queue_client import (
     TIMEOUT,
     barrier,  # noqa: F401 - fixture
@@ -265,6 +267,160 @@ async def test_the_answer_shows_in_the_outputs_and_a_password_does_not(open_clie
     assert "secret-2" not in json.dumps(outputs)
 
 
+async def waiting(client, request_id, *known):
+    """The input a request waits for, once it is another than the known ones."""
+
+    async def asked():
+        result = await client.result(request_id)
+        return result if result["input_id"] not in (None, *known) else None
+
+    return (await until(asked))["input_id"]
+
+
+@pytest.mark.parametrize("where", ["check", "send"])
+async def test_an_input_that_was_not_sent_can_be_answered_again(
+    open_client, stack, monkeypatch, caplog, where
+):
+    client = await open_client("A")
+    (a,) = await client.submit(("A", "print(input('?'))"))
+    input_id = await waiting(client, a)
+    kernel_client = stack._ExecutionStack__kernel_clients[client.kernel_id]
+
+    def fail(*args):
+        raise ConnectionError(*args)
+
+    with monkeypatch.context() as patch:
+        if where == "check":
+            patch.setattr(kernel_client.stdin_channel, "msg_ready", fail)
+        else:
+            patch.setattr(kernel_client, "input", fail)
+        status, _ = await client.answer(a, input_id, "secret-3", ok=False)
+
+    assert status == 500
+    result = await client.result(a)
+    assert (result["state"], result["input_id"]) == ("waiting_input", input_id)
+    assert result["outputs"] == []
+    await client.answer(a, input_id, "again")
+    assert await states(client, a) == ["succeeded"]
+    assert (await client.result(a))["outputs"][-1]["text"] == "again\n"
+    assert "secret-3" not in caplog.text
+
+
+async def test_an_answer_does_not_reach_the_next_input(open_client, stack, monkeypatch):
+    """The cell is interrupted, and asks for something else, while the answer is on its way."""
+    client = await open_client("A")
+    code = "try: input('1?')\nexcept KeyboardInterrupt: pass\nprint(input('2?'))"
+    (a,) = await client.submit(("A", code))
+    first = await waiting(client, a)
+    channel = stack._ExecutionStack__kernel_clients[client.kernel_id].stdin_channel
+    msg_ready, reached, passed = channel.msg_ready, asyncio.Event(), asyncio.Event()
+
+    async def held():
+        ready = await msg_ready()
+        reached.set()
+        await passed.wait()
+        return ready
+
+    monkeypatch.setattr(channel, "msg_ready", held)
+    late = asyncio.ensure_future(client.answer(a, first, "for the first", ok=False))
+    await reached.wait()
+    await client.kernel("interrupt")
+    second = await waiting(client, a, first)
+    passed.set()
+
+    status, answer = await late
+    assert (status, answer.get("reason")) == (409, "no_pending_input")
+    assert (await client.result(a))["input_id"] == second
+    await client.answer(a, second, "for the second")
+    assert await states(client, a) == ["succeeded"]
+    texts = "".join(o["text"] for o in (await client.result(a))["outputs"])
+    assert "for the second" in texts
+    assert "for the first" not in texts
+
+
+# -- requests that are not sent (T02, T08)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_cell_that_was_not_sent_keeps_its_outputs(open_client, stack, monkeypatch, when):
+    """Whether the kernel got it is only in doubt when the sending itself fails."""
+    client = await open_client("A", "B")
+    other = await open_client("A", path="other.ipynb", kernel_id=client.kernel_id)
+    sent = []
+    get_client = execution_stack.ExecutionStack._get_client
+
+    async def wrapper(stack, kernel_id):
+        kernel_client = await get_client(stack, kernel_id)
+        if when == "during" and not sent:
+            execute = kernel_client.execute
+
+            def fail(*args, **options):
+                sent.append(when)
+                kernel_client.execute = execute
+                raise ConnectionError
+
+            kernel_client.execute = fail
+        return kernel_client
+
+    async def moved(document_id, kernel_id):
+        if when == "before" and not sent:
+            sent.append(when)
+            raise ConnectionError
+        return False
+
+    monkeypatch.setattr(execution_stack.ExecutionStack, "_get_client", wrapper)
+    monkeypatch.setattr(stack, "_ExecutionStack__moved", moved)
+    a, b = await client.submit(("A", mark("A")), ("B", mark("B")))
+    (elsewhere,) = await other.submit(("A", mark("O")))
+
+    assert await states(other, elsewhere) == ["succeeded"]
+    assert await states(client, a, b) == (
+        ["cancelled", "succeeded"] if when == "before" else ["lost", "skipped"]
+    )
+    assert client.ran() == ("BO" if when == "before" else "O")
+    assert client.saved("A") == ("old\n", 17)
+    assert (await client.result(a))["delivered"] is False
+
+
+async def test_a_listener_that_fails_does_not_lose_the_cell(open_client, monkeypatch):
+    client = await open_client("A", "B")
+
+    def fail(**event):
+        raise RuntimeError
+
+    monkeypatch.setattr(event_logger, "emit", fail)
+    a, b = await client.submit(("A", mark("A")), ("B", mark("B")))
+
+    assert await states(client, a, b) == ["succeeded"] * 2
+    assert client.ran() == "AB"
+    await until(lambda: client.saved("A") == ("A\n", 1))
+
+
+@pytest.mark.parametrize("fails", ["enter", "exit"])
+async def test_a_cell_that_cannot_be_reset_still_runs(open_client, monkeypatch, fails):
+    client = await open_client("A", "B")
+    failed = []
+
+    @contextmanager
+    def transaction(self):
+        failed.append(self)
+        if fails == "exit":
+            yield
+        raise RuntimeError
+
+    monkeypatch.setattr(LoroCellHandle, "transaction", transaction)
+    a, b = await client.submit(("A", mark("A")), ("B", mark("B")))
+
+    assert await states(client, a, b) == ["succeeded"] * 2
+    assert failed
+    assert client.ran() == "AB"
+    results = ("documents", client.document_id, "results")
+    for request_id, name in ((a, "A"), (b, "B")):
+        result = await client.call("GET", *results, request_id, outputs="all")
+        assert [output["text"] for output in result["outputs"]] == [f"{name}\n"]
+        assert result["outputs_incomplete"] is False
+
+
 # -- kernels that go (T08)
 
 
@@ -388,11 +544,48 @@ async def test_a_renamed_notebook_gets_its_outputs(open_client, raw_fetch):
     assert (await client.call("GET", *parts, ok=False))[0] == 404
 
 
-async def test_a_copy_made_meanwhile_gets_no_outputs(open_client, raw_fetch):
+async def test_without_file_ids_no_notebook_gets_the_results_of_another(
+    open_client, jp_serverapp, stack
+):
+    """An id made from the path is also that of the notebook that takes its place."""
+    client = await open_client("A")
+    was = client.document_id
+    await client.ended((await client.submit(("A", mark("A"))))[0])
+    client.document_id = path_room_id(client.path)
+    # Kept by a server that named its notebooks so.
+    old = str(uuid.uuid4())
+    described = stack.store.of_document(was)[0]
+    meta = {**described, "request_id": old, "document_id": client.document_id}
+    stack.store.keep(meta, "[]")
+    jp_serverapp.web_app.settings.pop("file_id_manager")
+
+    status, answer = await client.submit(("A", mark("B")), ok=False)
+    assert (status, answer["reason"]) == (409, "no_file_id")
+    assert "jupyter server extension enable jupyter_server_fileid" in answer["message"]
+    for metadata in ({"document_id": client.document_id}, {"document_path": client.path}):
+        refused = await client.fetch(
+            *("api", "kernels", client.kernel_id, "execute"),
+            method="POST",
+            body=json.dumps({"code": mark("C"), "metadata": {"cell_id": "A", **metadata}}),
+            raise_error=False,
+        )
+        assert refused.code == 409
+    assert (await client.queue())["requests"] == []
+    documents = ("documents", client.document_id, "results")
+    for query in ({}, {"latest": "1"}, {"request_id": old}):
+        listed = await client.call("GET", *documents, **query)
+        assert (listed["results"], listed["expired"]) == ([], [])
+    assert (await client.call("GET", *documents, old, ok=False))[0] == 404
+    assert client.ran() == "A"
+
+
+async def test_a_copy_made_meanwhile_is_a_notebook_of_its_own(open_client, raw_fetch):
     """A copy has the same cell ids, and its own queue and results."""
     client = await open_client("A", "B")
     a, b = await client.submit(("A", gate("A")), ("B", mark("B")))
     await until(lambda: client.ran() == "A")
+    # The copy says that A runs, too, until it is opened.
+    await until(lambda: a in client.root.joinpath(client.path).read_text())
 
     copied = await raw_fetch(
         *("api", "contents"), method="POST", body=json.dumps({"copy_from": client.path})
@@ -400,6 +593,8 @@ async def test_a_copy_made_meanwhile_gets_no_outputs(open_client, raw_fetch):
     copy = json.loads(copied.body)["path"]
     room = await client.fetch(*("api", "loro", "session", copy), method="PUT", body="{}")
     stranger = json.loads(room.body)["roomId"]
+    await until(lambda: a not in client.root.joinpath(copy).read_text())
+    assert a in client.root.joinpath(client.path).read_text()
     before = client.root.joinpath(copy).read_text()
     client.release()
 
@@ -541,6 +736,34 @@ async def test_a_lost_reply(open_client, lose, quick, code, tags, state, after):
     await until(lambda: (client.saved("A") or [None, None])[1] == 1)
 
 
+@pytest.mark.parametrize("tagged", [False, True])
+async def test_a_lost_reply_after_an_interrupt(open_client, lose, quick, tagged):
+    """T16-A: the interrupt is known, if not what the cell made of it."""
+    client = await open_client("A", "B")
+    other = await open_client("A", path="other.ipynb", kernel_id=client.kernel_id)
+    lose.first(
+        lambda channel, message: (
+            channel == "shell" and message["header"]["msg_type"] == "execute_reply"
+        )
+    )
+    caught = mark("A") + "\nimport time\ntry: time.sleep(30)\nexcept KeyboardInterrupt: pass"
+    tags = ["raises-exception"] if tagged else []
+    a, b = await client.submit(
+        cells=[
+            {"cell_id": "A", "code": caught, "tags": tags},
+            {"cell_id": "B", "code": mark("B")},
+        ]
+    )
+    (elsewhere,) = await other.submit(("A", mark("O")))
+    await until(lambda: client.ran() == "A")
+
+    await client.kernel("interrupt")
+
+    assert await states(client, a, b) == ["lost", "skipped"]
+    assert await states(other, elsewhere) == ["succeeded"]
+    assert client.ran() == "AO"
+
+
 @pytest.mark.parametrize(
     "code,state,after", [("", "succeeded", "succeeded"), ("1/0", "failed", "skipped")]
 )
@@ -666,8 +889,17 @@ async def test_outputs_are_cleared_when_the_next_one_comes(open_client):
     results = [await client.ended(r) for r in (a, b, c)]
     texts = ["".join(o["text"] for o in r["outputs"]) for r in results]
     assert texts == ["1\n", "2\n", ""]
+    # A page that hid what the user cleared has to know that this was the code.
+    assert [r["clears"] for r in results] == [0, 1, 1]
+    # And a page that shares the notebook, whether there was anything to clear in it.
+    assert [r["emptied"] for r in results] == [0, 1, 1]
     await until(lambda: client.saved("C") == ("", 3))
     assert [client.saved(cell_id)[0] for cell_id in "AB"] == ["1\n", "2\n"]
+
+    code = "from IPython.display import clear_output\nclear_output()\nprint('3')\nclear_output()"
+    (last,) = await client.submit(("A", code))
+    result = await client.ended(last)
+    assert (result["clears"], result["emptied"]) == (2, 1)
 
 
 # -- limits (T03, T14)

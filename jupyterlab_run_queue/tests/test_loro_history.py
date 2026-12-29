@@ -333,7 +333,7 @@ async def test_a_cell_left_running_by_a_server_that_stopped(open_room, service):
     room.doc.commit()
     room_id = room.id
     assert await service.server.evict("notebook", room_id)
-    service.is_active = lambda request_id: request_id == "second"
+    service.is_active = lambda *asked: asked == ("second", room_id)
 
     again = NotebookModel((await service.server.open_room("notebook", room_id)).doc)
 

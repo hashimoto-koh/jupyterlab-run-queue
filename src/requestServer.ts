@@ -39,7 +39,14 @@ export interface IRequest {
   cell_id: string;
   seq: number;
   version: number;
+  /** The operation that last edited it, or took it out. */
+  changed_by?: string;
   state: RequestState;
+  /**
+   * Whether the kernel was given it: what its cell showed is gone from then on.
+   * Results of an older server do not say.
+   */
+  delivered?: boolean;
   input_id: string | null;
   excerpt: string;
   /** The start of the SHA-256 of its code; a result has it all. */
@@ -51,6 +58,8 @@ export interface IQueue {
   generation: string;
   epoch: string;
   revision: number;
+  /** When it was read, by the clock of the server: see `started` of a result. */
+  time: number;
   other_execution_active: boolean;
   /** When the server stops the kernel by itself; null if it does not. */
   idle_shutdown?: IIdleShutdown | null;
@@ -93,6 +102,15 @@ export interface IResult extends IRequest {
   execution_count: number | null;
   document_updated: boolean | null;
   outputs_incomplete: boolean;
+  /** How often the code cleared its outputs; an older server does not say. */
+  clears?: number;
+  /** How often that took outputs out of the notebook. */
+  emptied?: number;
+  /**
+   * Whether nothing ran in its cell since, for sure. Only in the answer about
+   * one request, and true when the answer left the server.
+   */
+  is_latest?: boolean;
   started: number | null;
   ended: number | null;
   /** Why the server has it in memory only: low_space or write_failed. */
@@ -102,7 +120,7 @@ export interface IResult extends IRequest {
 }
 
 export interface IAccepted {
-  requests: { request_id: string; cell_id: string }[];
+  requests: { request_id: string; cell_id: string; seq: number }[];
 }
 
 export type Outputs = 'all' | 'errors' | 'none';
@@ -128,9 +146,22 @@ export class RequestError extends Error {
   }
 }
 
-/** Whether nobody can tell if the server did what it was asked. */
+/**
+ * Whether nobody can tell if the server did what it was asked. An error that is
+ * not its own says no more than none: a proxy answered for it.
+ */
 export function isLostAnswer(error: unknown): boolean {
-  return !(error instanceof RequestError) || error.status > 500;
+  return isUnreachable(error) || (error as RequestError).status > 500;
+}
+
+/** Whether no answer came at all. */
+export function isUnreachable(error: unknown): boolean {
+  return !(error instanceof RequestError);
+}
+
+/** Whether what could not be read may be there at the next try. */
+export function mayReadLater(error: unknown): boolean {
+  return isUnreachable(error) || (error as RequestError).status >= 500;
 }
 
 /** The routes of the run queue, for one notebook. */
@@ -208,7 +239,10 @@ export class QueueClient {
     return (await this._get(path, query)).results;
   }
 
-  /** The last execution of each cell, and those that are not kept any more. */
+  /**
+   * The last execution of each cell, the last one that the kernel was given
+   * when that is another, and those that are not kept any more.
+   */
   latest(): Promise<{ results: IResult[]; expired?: IExpired[] }> {
     return this._get(['documents', this.documentId, 'results'], {
       latest: '1'
@@ -264,6 +298,15 @@ export class QueueClient {
     const body = { generation, operation_id: operationId, cells };
     const { edited } = await this._post(path, body, 'PATCH');
     return edited.map((item: { request_id: string }) => item.request_id);
+  }
+
+  /** The requests of a change that was made, as it was answered. */
+  async changed(kernelId: string, operationId: string): Promise<string[]> {
+    const path = ['kernels', kernelId, 'operations', operationId];
+    const { removed, edited } = await this._get(path);
+    return (
+      removed ?? edited.map((item: { request_id: string }) => item.request_id)
+    );
   }
 
   private _get(path: string[], query: object = {}): Promise<any> {
