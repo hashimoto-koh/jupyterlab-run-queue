@@ -96,13 +96,9 @@ class ExecutionDisplays:
         if self._cell_id is not None:
             self._registry.forget(self._document, lambda place: place.cell_id == self._cell_id)
 
-    def clear(self, emptied: bool = False) -> None:
-        """The code cleared the outputs of the execution.
-
-        `emptied` tells whether the notebook showed some, that went.
-        """
+    def clear(self) -> None:
+        """The code cleared the outputs of the execution."""
         self._request.clears += 1
-        self._request.emptied += emptied
         self._registry.forget(self._document, lambda place: place.request_id == self._request_id)
 
     def finish(self) -> None:

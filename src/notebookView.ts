@@ -4,36 +4,35 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
-import type { CellChange } from '@jupyter/ydoc';
+import type { CellChange, NotebookChange } from '@jupyter/ydoc';
 import { Cell, CodeCell, ICellModel } from '@jupyterlab/cells';
 import { NotebookActions, type NotebookPanel } from '@jupyterlab/notebook';
 import { JSONExt } from '@lumino/coreutils';
 import type { Panel } from '@lumino/widgets';
 import { cellDigest } from './digest';
-import { EXECUTION_METADATA_KEY, executionOf } from './executionMetadata';
+import {
+  EXECUTION_METADATA_KEY,
+  executionOf,
+  lastRunOf
+} from './executionMetadata';
 import { showInput } from './inputPrompt';
 import type { ICellInQueue, NotebookQueue } from './notebookQueue';
 import {
-  isMixed,
   normalizeServerOutputs,
   reconcileOutputSnapshot,
-  StalledOutputs,
-  untilShown
+  textLength
 } from './outputReconciliation';
 import {
   IRequest,
   IResult,
   isUnreachable,
-  mayReadLater
+  mayReadLater,
+  RequestError
 } from './requestServer';
 import { EDIT_STATES, EditState, QueueEdits } from './queueEdits';
 import { applyResult, showResult } from './resultDialog';
-import { SharedRuns } from './sharedRuns';
-import { isOutputRecoveryEnabled } from './settings';
 
-/** Milliseconds the outputs may take to come through the shared document. */
-const SHARED = 2000;
-/** The same, before the user is told that they did not. */
+/** Milliseconds the outputs may take, before the user is told that they did not come. */
 const MISSING = 10_000;
 /** Between two looks at the outputs of a running cell, in the page's own copy. */
 const FOLLOW = 100;
@@ -42,12 +41,10 @@ const MAX_FOLLOW = 1000;
 const MAX_WRITE = 30_000;
 /** How often the server may fail to give a result before it is left there. */
 const MAX_FAILURES = 10;
-/** How often a page writes the outputs of one run in a shared notebook. */
-const MAX_WRITES = 5;
-/** How often it looks whether they are there. */
-const MAX_LOOKS = 20;
-/** The same for a run that it only knows to be there. */
-const MAX_UNSEEN = 4;
+/** Milliseconds until a cell that changed is compared with its result again. */
+const AGAIN = 1000;
+/** How many results are read at once to compare them. */
+const COMPARISONS = 4;
 /** Milliseconds a cell may be shown as running and not be, before it is reset. */
 const STALE = 5000;
 
@@ -62,7 +59,7 @@ interface IPrompt {
   answered: number | null;
 }
 
-/** What this page knows of a request it follows; its outputs are not kept. */
+/** What this page knows of a request whose outputs it writes; they are not kept. */
 interface IFollowed {
   cellId: string;
   /** How many outputs the server had at the last look. */
@@ -73,35 +70,24 @@ interface IFollowed {
   hidden: number;
   /** How often the user had cleared the cell. */
   userClears: number;
-  /** How often a shared notebook lost them since the last look. */
-  emptied: number;
-  /** How often that was the code, as the server said at the last look. */
-  known: number;
 }
 
-/** The outputs of the last run of a cell, as this page left them in a shared notebook. */
-interface IWritten {
-  result: IResult;
-  followed: IFollowed;
-  /** How often this page wrote them. */
-  times: number;
-  /** What the server had, and what the cell made of it. */
-  outputs: any[];
-  shown: any[];
-  /** Whether they are being looked at. */
-  busy: boolean;
+/** An execution whose outputs did not come to its cell, as far as is known. */
+interface IMissing {
+  request: string;
+  /** Whether the cell may show them: they could not be compared. */
+  isUnsure: boolean;
+  /** Whether the server does not keep them any more. */
+  isGone: boolean;
 }
-
-/** The views of a notebook in a page have the same models. */
-const runs = new SharedRuns();
 
 /**
  * Shows the run queue in the cells of a notebook.
  *
  * What it adds is in elements of its own: the prompt, the execution count and
  * the outputs stay those of the notebook. The outputs are written by the
- * server into the shared document; only a notebook that has none, or the
- * recovery setting, makes this page write them.
+ * server into the shared document, and by nobody else. Only a notebook that is
+ * not shared gets them from this page.
  */
 export class NotebookView {
   constructor(
@@ -114,27 +100,41 @@ export class NotebookView {
     _queue.changed.connect(this._update, this);
     _queue.ended.connect(this._onEnded, this);
     _queue.forgotten.connect(this._onForgotten, this);
+    _queue.wasPut.connect(this._onPut, this);
     _panel.content.modelContentChanged.connect(this._update, this);
+    _panel.context.model.sharedModel.changed.connect(this._onState, this);
     _panel.disposed.connect(this._onDisposed, this);
     NotebookActions.outputCleared.connect(this._onCleared, this);
     this._update();
   }
 
-  private get _pageWrites(): boolean {
-    return (
-      isOutputRecoveryEnabled() || !this._panel.context.model.collaborative
-    );
+  /** Whether the server writes the outputs, and not this page. */
+  private get _isShared(): boolean {
+    return !!this._panel.context.model.collaborative;
   }
 
   private _onDisposed(): void {
     clearTimeout(this._timer);
+    this._again.forEach(clearTimeout);
     this._edits.changed.disconnect(this._update, this);
     this._queue.changed.disconnect(this._update, this);
     this._queue.ended.disconnect(this._onEnded, this);
     this._queue.forgotten.disconnect(this._onForgotten, this);
+    this._queue.wasPut.disconnect(this._onPut, this);
     NotebookActions.outputCleared.disconnect(this._onCleared, this);
+    this._panel.context.model.sharedModel.changed.disconnect(
+      this._onState,
+      this
+    );
     // The cells of a notebook outlive one of its views.
     [...this._watched.values()].forEach(unwatch => unwatch());
+  }
+
+  /** The server tells there of what it wrote. */
+  private _onState(_sender: unknown, { stateChange }: NotebookChange): void {
+    if (stateChange) {
+      this._update();
+    }
   }
 
   /** Redraw soon: many changes come together. */
@@ -150,23 +150,15 @@ export class NotebookView {
       return;
     }
     const states = this._queue.cells();
-    const { queue, readAt, returns } = this._queue;
-    const isBack = returns !== this._returns;
-    this._returns = returns;
     for (const cell of this._panel.content.widgets) {
       if (!(cell instanceof CodeCell)) {
         continue;
       }
       this._watch(cell);
-      if (queue) {
-        runs.settle(cell.model, readAt, queue.time);
-      }
-      const written = this._written.get(cell.model);
-      if (isBack && written?.outputs.some(isDisplay)) {
-        // Another cell may have updated it before the document had it.
-        this._lookAgain(cell, written);
-      }
       const id = cell.model.sharedModel.getId();
+      if (this._queue.loaded) {
+        this._expect(id);
+      }
       const state = states.get(id);
       const edit = state ? this._edits.stateOf(cell.model.sharedModel) : null;
       this._drawStatus(cell, statusOf(cell, state, edit));
@@ -175,7 +167,7 @@ export class NotebookView {
       this._reset(cell, state?.active ?? null);
       // Until the kernel has it, the cell keeps what it shows.
       const delivered = this._delivered(id);
-      if (delivered && this._pageWrites) {
+      if (delivered && !this._isShared) {
         void this._follow(cell, delivered);
       }
     }
@@ -200,7 +192,6 @@ export class NotebookView {
     this._watched.set(cell, unwatch);
     sharedModel.changed.connect(look);
     cell.disposed.connect(unwatch);
-    this._look(cell);
   }
 
   // -- what is shown
@@ -240,6 +231,7 @@ export class NotebookView {
       notes.push('The code was changed after this execution started.');
     }
     let kept = false;
+    let where: 'elsewhere' | 'unsure' | undefined;
     if (!active && last) {
       if (
         last.state === 'lost' &&
@@ -256,19 +248,48 @@ export class NotebookView {
       }
     }
     if (!active && output) {
-      const { request_id } = output;
-      kept =
-        !shown &&
-        this._seen.get(id) !== request_id &&
-        (output.document_updated === false ||
-          this._missing.get(id) === request_id);
-      if (shown) {
-        this._seen.set(id, request_id);
-      }
-      if (kept) {
-        notes.push(
-          'The outputs of the last execution are kept on the server, not in this notebook.'
-        );
+      const { request_id, document_updated } = output;
+      const missing =
+        this._missing.get(id)?.request === request_id
+          ? this._missing.get(id)
+          : undefined;
+      if (
+        missing ||
+        (!this._isShared &&
+          !shown &&
+          this._seen.get(id) !== request_id &&
+          document_updated === false)
+      ) {
+        const isGone =
+          missing?.isGone ||
+          this._queue.expired.some(result => result.request_id === request_id);
+        const isUnsure = !!missing?.isUnsure;
+        kept = !isGone;
+        if (isUnsure) {
+          where = 'unsure';
+          notes.push(
+            'It is not known whether the cell shows the outputs of the last execution.'
+          );
+          if (isGone) {
+            notes.push('The server does not keep its outputs any more.');
+          }
+        } else if (isGone) {
+          notes.push(
+            'The outputs of the last execution did not come, and the server does not keep them any more.'
+          );
+        } else if (!this._isShared || document_updated === false) {
+          notes.push(
+            'The outputs of the last execution are kept on the server, not in this notebook.'
+          );
+        } else {
+          where = document_updated ? 'elsewhere' : 'unsure';
+          notes.push(
+            'The outputs of the last execution did not come to this page.'
+          );
+          if (document_updated) {
+            notes.push('Reload it to see them.');
+          }
+        }
       }
     }
     const text = notes.join(' ');
@@ -295,7 +316,8 @@ export class NotebookView {
           this._queue,
           output!,
           this._panel.content.rendermime,
-          cell
+          cell,
+          where
         );
       };
       element.append(' ', button);
@@ -379,54 +401,47 @@ export class NotebookView {
 
   // -- outputs
 
-  private get _isShared(): boolean {
-    return !!this._panel.context.model.collaborative;
+  /** Whether the document has all that the server wrote of a run. */
+  private _hasRun({ cell_id, request_id }: IResult): boolean {
+    const { sharedModel } = this._panel.context.model;
+    return lastRunOf(sharedModel, cell_id) === request_id;
   }
 
-  /** Keep what the document did to a cell, for the outputs this page writes. */
+  /** A cell of a notebook that is not shared may have got what is missing. */
   private _look(cell: CodeCell): void {
-    const { model } = cell;
-    if (!this._isShared || this._panel.isDisposed || runs.isWriting(model)) {
+    const id = cell.model.sharedModel.getId();
+    const last = this._queue.lastDelivered(id);
+    if (
+      this._isShared ||
+      !last ||
+      this._missing.get(id)?.request !== last.request_id ||
+      cell.model.sharedModel.execution_count !== last.execution_count
+    ) {
       return;
     }
-    const outputs = model.sharedModel.getOutputs();
-    const running = executionOf(cell);
-    const written = this._written.get(model);
-    // Once the run is over, a page that takes out what is there twice leaves
-    // the rest; a user leaves nothing.
-    const isKept =
-      outputs.length > 0 && !!written && !this._isOver(cell, written.result);
-    runs.look(model, running, outputs.length, this._queue.reads, isKept);
-    const count = model.sharedModel.execution_count;
-    if (
-      written &&
-      (isMixed(outputs, written.outputs) ||
-        // A cell that is cleared, or starts, has neither outputs nor a number.
-        (count === null
-          ? outputs.length > 0 && !running
-          : count !== written.result.execution_count))
-    ) {
-      // Another page wrote too, them or those of an earlier run, and that comes
-      // only now. One of the pages is the first to see it.
-      this._lookAgain(cell, written);
-    }
+    clearTimeout(this._again.get(id));
+    this._again.set(
+      id,
+      setTimeout(() => {
+        this._again.delete(id);
+        void this._check(last);
+      }, AGAIN)
+    );
   }
 
-  /** Compare soon what this page left in a cell with the result. */
-  private _lookAgain(cell: CodeCell, written: IWritten): void {
-    if (written.busy) {
-      return;
+  /** The outputs of a run are in its cell, or were: nothing is to be told. */
+  private _confirm(result: IResult): void {
+    const { cell_id, request_id } = result;
+    this._seen.set(cell_id, request_id);
+    if (this._missing.get(cell_id)?.request === request_id) {
+      this._missing.delete(cell_id);
     }
-    written.busy = true;
-    setTimeout(
-      () => {
-        // Unless a later run took its place.
-        if (this._written.get(cell.model) === written) {
-          void this._recover(cell, written.result, written.followed);
-        }
-      },
-      SHARED * (1 + Math.random())
-    );
+    this._queue.setMissed(result, false);
+    this._update();
+  }
+
+  private _onPut(_sender: unknown, result: IResult): void {
+    this._confirm(result);
   }
 
   private _onCleared(_sender: unknown, { cell }: { cell: Cell }): void {
@@ -437,15 +452,6 @@ export class NotebookView {
       return;
     }
     this._userClears.set(cell.model, this._userClearsOf(cell) + 1);
-    if (this._isShared) {
-      // The document may be ahead of what the server told this page: nobody
-      // knows how much was cleared. It brings what comes next.
-      runs.clear(cell.model, this._queue.reads);
-      if (this._pageWrites) {
-        // What starts after this read is not concerned.
-        this._queue.refresh();
-      }
-    }
   }
 
   /** How often the user cleared the outputs of a cell in this page. */
@@ -458,10 +464,8 @@ export class NotebookView {
       cellId: cell.model.sharedModel.getId(),
       count: 0,
       clears: 0,
-      known: 0,
       hidden: 0,
-      userClears: this._userClearsOf(cell),
-      emptied: 0
+      userClears: this._userClearsOf(cell)
     };
   }
 
@@ -485,15 +489,6 @@ export class NotebookView {
     return normalizeServerOutputs(outputs.slice(followed.hidden));
   }
 
-  /** Give up on a request whose outputs went, if its code did not clear them. */
-  private _judge(cell: CodeCell, followed: IFollowed, result: IResult): void {
-    const { request_id, emptied = 0 } = result;
-    if (followed.emptied > 0 && followed.emptied > emptied - followed.known) {
-      runs.leave(cell.model, request_id);
-    }
-    Object.assign(followed, { emptied: 0, known: emptied });
-  }
-
   private _onEnded(_sender: NotebookQueue, result: IResult): void {
     const { request_id: id, cell_id } = result;
     this._live.set(cell_id, id);
@@ -504,31 +499,214 @@ export class NotebookView {
     if (!cell) {
       return;
     }
-    if (this._pageWrites) {
-      if (this._queue.lastDelivered(cell_id)?.request_id === id) {
-        if (!this._isShared) {
-          void this._write(cell, result, followed);
-        } else if (this._recovered.get(cell.model) !== id) {
-          void this._recover(cell, result, followed);
-        }
-      }
-    } else if (
-      this._queue.lastRun(cell_id)?.request_id === id &&
-      result.execution_count !== null
+    if (
+      !this._isShared &&
+      this._queue.lastDelivered(cell_id)?.request_id === id
     ) {
-      setTimeout(() => this._miss(result), MISSING);
+      void this._write(cell, result, followed);
+    } else if (!this._isShared) {
+      this._rest(cell);
     }
   }
 
-  /** Tell that the outputs of a run did not come, if that is so. */
-  private _miss({ cell_id, request_id }: IResult): void {
-    if (
-      this._queue.lastDelivered(cell_id)?.request_id === request_id &&
-      this._seen.get(cell_id) !== request_id
-    ) {
-      this._missing.set(cell_id, request_id);
-      this._update();
+  /** A run that this page followed is over, and nothing is written of it. */
+  private _rest(cell: CodeCell): void {
+    const { sharedModel } = cell.model;
+    if (!cell.isDisposed && !this._delivered(sharedModel.getId())) {
+      sharedModel.executionState = 'idle';
     }
+  }
+
+  /** Look whether the last run of a cell came to it, now or later. */
+  private _expect(id: string): void {
+    const last = this._queue.lastDelivered(id);
+    if (
+      !last ||
+      this._seen.get(id) === last.request_id ||
+      // As far as the queue tells: the results may know better.
+      this._delivered(id)
+    ) {
+      return;
+    }
+    if (this._isShared) {
+      this._expectShared(last);
+    } else if (this._isNews(last, 'ended')) {
+      if (
+        last.execution_count !== null &&
+        this._writes.get(id) !== last.request_id
+      ) {
+        this._recall(last);
+      }
+    }
+  }
+
+  /** Whether this was not known of the last run of its cell. */
+  private _isNews({ cell_id, request_id }: IResult, what: string): boolean {
+    const known = `${request_id} ${what}`;
+    const isNews = this._known.get(cell_id) !== known;
+    this._known.set(cell_id, known);
+    return isNews;
+  }
+
+  private _expectShared(last: IResult): void {
+    const { cell_id: id, request_id, document_updated } = last;
+    // What the server knows of its document may change.
+    const isThere = this._queue.isInDocument(last);
+    const isMissing = this._missing.get(id)?.request === request_id;
+    if (this._hasRun(last)) {
+      this._confirm(last);
+    } else if (document_updated === false) {
+      if (this._isNews(last, 'not written')) {
+        this._miss(last, {});
+      }
+    } else if (document_updated === null) {
+      // Of an older one, the notebook has what it has.
+      if (this._live.get(id) === request_id && this._isNews(last, 'unsure')) {
+        this._awaitSoon(last);
+      }
+    } else if (isThere === false) {
+      this._isNews(last, 'not there');
+      if (isMissing) {
+        // Its document has nothing to bring any more.
+        this._missing.delete(id);
+        this._queue.setMissed(last, false);
+        this._update();
+      }
+    } else if (
+      this._isNews(last, isThere ? 'there' : 'not known') &&
+      !isMissing
+    ) {
+      this._awaitSoon(last);
+    }
+  }
+
+  private _awaitSoon(result: IResult): void {
+    const { request_id } = result;
+    if (!this._awaited.has(request_id)) {
+      this._awaited.add(request_id);
+      setTimeout(() => {
+        this._awaited.delete(request_id);
+        void this._await(result);
+      }, MISSING);
+    }
+  }
+
+  /** Tell when the shared document did not bring a run in time. */
+  private async _await(result: IResult): Promise<void> {
+    const cell = this._cell(result.cell_id);
+    const isOver = (): boolean =>
+      !cell || this._isOver(cell, result) || this._hasRun(result);
+    if (isOver()) {
+      return;
+    }
+    try {
+      // Another may have run since; or the result is not kept.
+      await this._queue.review();
+    } catch {
+      this._awaitSoon(result);
+      return;
+    }
+    if (
+      !isOver() &&
+      (result.document_updated === null || this._queue.isInDocument(result))
+    ) {
+      this._miss(result, {});
+    }
+  }
+
+  /**
+   * Look whether a notebook that is not shared has a run that this page did not
+   * write. If its number is there, it may be that of a run before a restart.
+   */
+  private _recall(result: IResult): void {
+    const cell = this._cell(result.cell_id);
+    if (!cell) {
+      return;
+    }
+    const outputs = cell.model.sharedModel.getOutputs();
+    if (
+      !this._queue.isNew(result) &&
+      cell.model.sharedModel.execution_count === result.execution_count &&
+      outputs.length === result.outputs_count &&
+      textLength(outputs) === result.outputs_length
+    ) {
+      // It was saved with the notebook. Not all of them are read to be sure.
+      this._confirm(result);
+    } else {
+      void this._check(result);
+    }
+  }
+
+  /** Tell when a notebook that is not shared does not have a run. */
+  private async _check(result: IResult): Promise<void> {
+    const cell = this._cell(result.cell_id);
+    if (!cell || this._isSettled(cell, result)) {
+      return;
+    }
+    if (this._hasNumber(cell, result)) {
+      // A few at a time: they may be long, and many.
+      const slot = (this._compared += 1) % COMPARISONS;
+      this._comparisons[slot] = Promise.resolve(this._comparisons[slot]).then(
+        () => this._compare(cell, result)
+      );
+      return;
+    }
+    // It may be the number of a later run; or the result is not kept.
+    await this._queue.review().catch(() => undefined);
+    if (!this._isSettled(cell, result) && !this._hasNumber(cell, result)) {
+      this._miss(result, {});
+    }
+  }
+
+  private _hasNumber(cell: CodeCell, { execution_count }: IResult): boolean {
+    return cell.model.sharedModel.execution_count === execution_count;
+  }
+
+  /** Whether it is known by now what the cell has, or it does not matter. */
+  private _isSettled(cell: CodeCell, result: IResult): boolean {
+    const { cell_id, request_id } = result;
+    return (
+      this._isOver(cell, result) ||
+      this._seen.get(cell_id) === request_id ||
+      // Its outputs are on their way.
+      (this._writes.get(cell_id) === request_id &&
+        this._missing.get(cell_id)?.request !== request_id)
+    );
+  }
+
+  /** Compare what a cell shows with the outputs of its last run. */
+  private async _compare(cell: CodeCell, result: IResult): Promise<void> {
+    if (this._isSettled(cell, result)) {
+      return;
+    }
+    const full = await this._result(cell, result);
+    if (this._isSettled(cell, result)) {
+      return;
+    }
+    if (full === null || full === 'gone') {
+      this._miss(result, { isUnsure: true, isGone: full === 'gone' });
+      return;
+    }
+    const [shown, outputs] = [
+      cell.model.sharedModel.getOutputs(),
+      full.outputs ?? []
+    ].map(normalizeServerOutputs);
+    if (this._hasNumber(cell, result) && JSONExt.deepEqual(shown, outputs)) {
+      this._confirm(result);
+    } else {
+      this._miss(result, {});
+    }
+  }
+
+  /** Tell that the outputs of a run did not come. */
+  private _miss(
+    result: IResult,
+    { isUnsure = false, isGone = false }: Partial<IMissing>
+  ): void {
+    const { cell_id, request_id } = result;
+    this._missing.set(cell_id, { request: request_id, isUnsure, isGone });
+    this._queue.setMissed(result, true);
+    this._update();
   }
 
   /** The server does not know how a request ended: nothing more comes of it. */
@@ -555,8 +733,7 @@ export class NotebookView {
       return;
     }
     this._followed.add(id);
-    const { model } = cell;
-    const { sharedModel } = model;
+    const { sharedModel } = cell.model;
     const followed: IFollowed = {
       ...this._newFollowed(cell),
       // Of a cell that was moved, what was cleared before stays so.
@@ -564,19 +741,13 @@ export class NotebookView {
       userClears: this._userClearsOf(cell)
     };
     this._outputs.set(id, followed);
-    if (!this._isShared) {
-      this._newest.set(followed.cellId, {
-        generation: this._queue.queue?.generation,
-        seq: request.seq
-      });
-      cell.outputArea.model.clear();
-      sharedModel.execution_count = null;
-      sharedModel.executionState = 'running';
-    }
-    // Not the same in all the pages: one of them writes, and the others see it.
-    const stalled = this._isShared
-      ? new StalledOutputs(SHARED * (1 + Math.random()))
-      : null;
+    this._newest.set(followed.cellId, {
+      generation: this._queue.queue?.generation,
+      seq: request.seq
+    });
+    cell.outputArea.model.clear();
+    sharedModel.execution_count = null;
+    sharedModel.executionState = 'running';
     let previous: any[] | undefined;
     for (let delay = FOLLOW; ; delay = Math.min(delay * 2, MAX_FOLLOW)) {
       if (!this._isFollowed(cell, id)) {
@@ -584,37 +755,15 @@ export class NotebookView {
         this._followed.delete(id);
         return;
       }
-      // Asked after that: the answer knows of what the code cleared by then.
-      followed.emptied += runs.takeEmptied(model, id);
-      const changes = runs.changes(model);
       try {
         const client = await this._queue.client();
         const kernelId = this._queue.kernelId!;
         const result = await client.running(kernelId, id, 'all');
-        let isOurs = true;
-        if (this._isShared) {
-          this._judge(cell, followed, result);
-          const whole = runs.isWhole(model, id, result.started);
-          if (whole === false) {
-            // The document brings what comes next, or the server keeps it.
-            return;
-          }
-          isOurs =
-            whole === true &&
-            result.is_latest === true &&
-            changes === runs.changes(model);
-        }
         // The answer may come when the cell runs again, or is over.
-        if (isOurs && this._isFollowed(cell, id) && result.ended === null) {
+        if (this._isFollowed(cell, id) && result.ended === null) {
           const outputs = this._wanted(cell, followed, result);
-          if (stalled?.check(sharedModel.getOutputs(), outputs) ?? true) {
-            runs.write(model, () => {
-              reconcileOutputSnapshot(cell, outputs, previous);
-              return sharedModel.getOutputs().length;
-            });
-            stalled?.wrote(sharedModel.getOutputs());
-            previous = outputs;
-          }
+          reconcileOutputSnapshot(cell, outputs, previous);
+          previous = outputs;
         }
       } catch {
         // The next look, or the result, makes up for it.
@@ -623,7 +772,7 @@ export class NotebookView {
     }
   }
 
-  /** Whether a cell runs this request, and this page may write its outputs. */
+  /** Whether a cell runs this request. */
   private _isFollowed(cell: CodeCell, requestId: string): boolean {
     const id = cell.model.sharedModel.getId();
     return !cell.isDisposed && this._delivered(id)?.request_id === requestId;
@@ -650,11 +799,14 @@ export class NotebookView {
     );
   }
 
-  /** The outputs of a run; null if they are of no use, or cannot be had. */
+  /**
+   * The outputs of a run; `gone` if the server does not keep them any more, and
+   * null if they are of no use, or cannot be had.
+   */
   private async _result(
     cell: CodeCell,
     result: IResult
-  ): Promise<IResult | null> {
+  ): Promise<IResult | 'gone' | null> {
     let failures = 0;
     for (let delay = FOLLOW; ; delay = Math.min(delay * 2, MAX_WRITE)) {
       try {
@@ -664,7 +816,9 @@ export class NotebookView {
         if (!isUnreachable(error)) {
           failures += 1;
         }
-        // It is not kept any more, or it cannot be read.
+        if (error instanceof RequestError && error.status === 410) {
+          return 'gone';
+        }
         if (!mayReadLater(error) || failures >= MAX_FAILURES) {
           return null;
         }
@@ -682,6 +836,7 @@ export class NotebookView {
     result: IResult,
     followed = this._newFollowed(cell)
   ): Promise<void> {
+    this._writes.set(result.cell_id, result.request_id);
     const isOpen = (): boolean =>
       !this._isOver(cell, result) && !this._isPast(result);
     // What was cleared while it ran; from here on, a clear is about all of it.
@@ -691,11 +846,12 @@ export class NotebookView {
     }
     const full = await this._result(cell, result);
     if (!isOpen()) {
+      this._rest(cell);
       return;
     }
     cell.model.sharedModel.executionState = 'idle';
-    if (!full) {
-      this._miss(result);
+    if (!full || full === 'gone') {
+      this._miss(result, { isGone: full === 'gone' });
       return;
     }
     // The user has the last word. The result is still on the server.
@@ -704,133 +860,19 @@ export class NotebookView {
       if (!this._shows(cell, outputs, full)) {
         applyResult(cell, outputs, full.execution_count);
       }
-    }
-  }
-
-  /**
-   * Give a cell of a shared notebook the outputs of its last run, if neither
-   * the server nor another page does. See `SharedRuns` for when that is safe.
-   */
-  private async _recover(
-    cell: CodeCell,
-    result: IResult,
-    followed = this._newFollowed(cell)
-  ): Promise<void> {
-    const { model } = cell;
-    const { request_id: id, started } = result;
-    this._recovered.set(model, id);
-    let written: Omit<IWritten, 'busy'> | undefined = this._written.get(model);
-    if (written?.result.request_id !== id) {
-      this._written.delete(model);
-      written = undefined;
-      await untilShown(cell, result, SHARED);
-    }
-    let isPast = false;
-    for (let looks = 0; looks < MAX_LOOKS; looks++) {
-      if (
-        this._isOver(cell, result) ||
-        runs.isWhole(model, id, started) === false
-      ) {
-        break;
-      }
-      // All that is known of the cell is from before the question.
-      followed.emptied += runs.takeEmptied(model, id);
-      const changes = runs.changes(model);
-      const full = await this._result(cell, result);
-      if (!full) {
-        this._miss(result);
-      }
-      if (!full?.is_latest || this._isOver(cell, result)) {
-        isPast = full?.is_latest === false;
-        break;
-      }
-      this._judge(cell, followed, full);
-      if (runs.isWhole(model, id, started) && changes === runs.changes(model)) {
-        const outputs = normalizeServerOutputs(full.outputs ?? []);
-        if (this._shows(cell, outputs, full, written)) {
-          model.sharedModel.executionState = 'idle';
-          written ??= { result, followed, times: 0, outputs, shown: outputs };
-          this._written.set(model, { ...written, busy: false });
-          return;
-        }
-        const times = (written?.times ?? 0) + 1;
-        if (times > MAX_WRITES) {
-          break;
-        }
-        runs.write(model, () => {
-          applyResult(cell, outputs, full.execution_count);
-          return model.sharedModel.getOutputs().length;
-        });
-        const shown = model.sharedModel.getOutputs();
-        written = { result, followed, times, outputs, shown };
-        this._written.set(model, { ...written, busy: true });
-      }
-      // Another page may have written the same at the same time, or the server
-      // after all: the outputs are there twice. One page is the first to see.
-      // If they did so at the same time again, they take more different times.
-      const spread = 2 ** Math.min(written?.times ?? 0, 3);
-      await new Promise(resolve =>
-        setTimeout(resolve, SHARED * (1 + Math.random() * spread))
-      );
-    }
-    if (this._written.get(model)?.result.request_id === id) {
-      this._written.delete(model);
-    }
-    void this._recoverNext(cell, result, isPast);
-  }
-
-  /**
-   * Go on with a later run of a cell than one this page may have written.
-   *
-   * It may know nothing of it, if it began and ended between two looks at the
-   * queue. One that is in the queue comes here once it ends.
-   *
-   * @param isSure Whether there is one
-   */
-  private async _recoverNext(
-    cell: CodeCell,
-    { cell_id, request_id }: IResult,
-    isSure: boolean
-  ): Promise<void> {
-    if (isSure) {
-      this._queue.refresh();
-    }
-    for (let looks = 0; looks < (isSure ? MAX_UNSEEN : 1); looks++) {
-      if (cell.isDisposed || this._panel.isDisposed) {
-        return;
-      }
-      const last = this._queue.lastDelivered(cell_id);
-      if (this._delivered(cell_id)) {
-        return;
-      }
-      if (last && last.request_id !== request_id) {
-        if (this._recovered.get(cell.model) !== last.request_id) {
-          await this._recover(cell, last);
-        }
-        return;
-      }
-      if (isSure) {
-        await this._queue.review().catch(() => undefined);
-        await new Promise(resolve => setTimeout(resolve, SHARED));
-      }
+      this._confirm(result);
     }
   }
 
   /** Whether a cell shows a run as it is on the server. */
   private _shows(
-    cell: CodeCell,
+    { model: { sharedModel } }: CodeCell,
     outputs: any[],
-    { execution_count }: IResult,
-    written?: Pick<IWritten, 'outputs' | 'shown'>
+    { execution_count }: IResult
   ): boolean {
-    const shown = cell.model.sharedModel.getOutputs();
     return (
-      cell.model.sharedModel.execution_count === execution_count &&
-      (JSONExt.deepEqual(shown, outputs) ||
-        // As the model of the cell made it.
-        (!!written &&
-          JSONExt.deepEqual(outputs, written.outputs) &&
-          JSONExt.deepEqual(shown, written.shown)))
+      sharedModel.execution_count === execution_count &&
+      JSONExt.deepEqual(sharedModel.getOutputs(), outputs)
     );
   }
 
@@ -877,7 +919,6 @@ export class NotebookView {
   }
 
   private _timer: ReturnType<typeof setTimeout> | undefined;
-  private _returns = 0;
   /** The cells whose changes are followed, and how to stop. */
   private _watched = new Map<CodeCell, () => void>();
   private _prompts = new Map<string, IPrompt>();
@@ -890,24 +931,26 @@ export class NotebookView {
     { generation: string | undefined; seq: number }
   >();
   private _userClears = new WeakMap<ICellModel, number>();
-  private _written = new WeakMap<ICellModel, IWritten>();
-  /** The last request that `_recover` was asked for, by cell. */
-  private _recovered = new WeakMap<ICellModel, string>();
   /** By cell, the last request whose outputs were in the notebook at some time. */
   private _seen = new Map<string, string>();
   /** The last one whose outputs did not come. */
-  private _missing = new Map<string, string>();
+  private _missing = new Map<string, IMissing>();
+  /** The cells to look at again, as they changed. */
+  private _again = new Map<string, ReturnType<typeof setTimeout>>();
+  private _comparisons: Promise<void>[] = [];
+  private _compared = 0;
+  /** The last one that this page wrote, or tried to. */
+  private _writes = new Map<string, string>();
+  /** The last one that this page knows of, and what it knew of it. */
+  private _known = new Map<string, string>();
+  /** The requests that the shared document gets some time to bring. */
+  private _awaited = new Set<string>();
   /** The last one that ended while this page was open. */
   private _live = new Map<string, string>();
   private _stale = new WeakMap<
     CodeCell,
     { request: string; time: number; read: number }
   >();
-}
-
-/** Whether another cell may update an output. */
-function isDisplay({ output_type }: any): boolean {
-  return output_type === 'display_data' || output_type === 'execute_result';
 }
 
 /** What the queue says of a cell, in a few words. */

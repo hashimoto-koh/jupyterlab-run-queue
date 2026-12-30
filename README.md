@@ -1,21 +1,54 @@
 # JupyterLab Run Queue
 
-Runs the cells of a notebook on the Jupyter server: a reload, a closed laptop or a
-dropped connection does not stop them, and their outputs are in the notebook when you
-come back.
+Queue cells on the Jupyter server and decide which ones run next. Once the server
+has accepted the cells, you can close the browser and later open the notebook on
+another device to check the outputs and manage the remaining queue.
 
 > **Status: in development, not released.** The package is on neither PyPI nor npm.
 
-JupyterLab Run Queue is a fork of
-[`jupyter-server-nbmodel`](https://github.com/datalayer/jupyter-server-nbmodel) by
-Datalayer, with the panel of
-[`jupyterlab-cell-queue`](https://github.com/quietuseful/jupyterlab-cell-queue) rewritten for a
-queue on the server. It is maintained separately, and not endorsed by either project.
-[UPSTREAM.md](UPSTREAM.md) records the revisions and the licenses.
+## Why this project exists
 
-It is one Python package, `jupyterlab-run-queue`, that holds the server extension
-(`jupyterlab_run_queue`) and the JupyterLab extension (`jupyterlab-run-queue`). Run the
-snippet below in JupyterLab, reload the page, and the numbers go on.
+We are grateful to the authors and contributors of two excellent projects that
+make JupyterLab especially useful for long-running calculations.
+
+- Datalayer's [`jupyter-server-nbmodel`](https://github.com/datalayer/jupyter-server-nbmodel)
+  lets the server run cells and collect their outputs. You can close the browser or
+  lose your connection and still see the results when you return.
+- [`jupyterlab-cell-queue`](https://github.com/quietuseful/jupyterlab-cell-queue)
+  gives you a clear view of what is running and what is waiting. You can remove one
+  waiting cell or stop after the current cell without interrupting a calculation
+  that may already have taken hours.
+
+**We created JupyterLab Run Queue because these two extensions cannot be used
+together, and we wanted both capabilities in the same notebook.** Both replace
+JupyterLab's cell executor (`INotebookCellExecutor`), and only one can be active.
+The executor decides what happens when you press Shift+Enter or choose **Run All**.
+In `jupyterlab-cell-queue`, the browser tab holds the waiting cells and sends them
+to the kernel one at a time. Closing the tab discards the waiting cells.
+
+JupyterLab Run Queue is a fork of `jupyter-server-nbmodel`. We adapted the panel and
+commands from `jupyterlab-cell-queue` to work with a queue on the server. A single
+executor submits cells to that queue. The server sends one cell at a time to each
+kernel, so you can still remove a waiting cell before the kernel receives it.
+
+For example, suppose you queue three cells to train a model, run an optional
+diagnostic, and save the model. While training runs, you decide to skip the
+diagnostic. Remove just that cell in the **Run Queue** panel. Once the server
+confirms the removal, you can close the tab. If training finishes successfully,
+the save cell runs next, even if no browser is connected. The same server and
+kernel must stay running.
+
+Install the single Python package `jupyterlab-run-queue` to get both the server
+extension (`jupyterlab_run_queue`) and the JupyterLab extension (`jupyterlab-run-queue`).
+If you already use either upstream extension, see [Beside other extensions](#beside-other-extensions)
+before switching. This fork is independently maintained and is not endorsed by
+either upstream project. [UPSTREAM.md](UPSTREAM.md) records the revisions, credits,
+and licenses.
+
+## Try it
+
+After [installation](#install), run the snippet below in JupyterLab and reload the page.
+The numbers keep coming.
 
 ```py
 import time
@@ -107,7 +140,8 @@ that extension a cell that was frozen runs.
 - Configuration: `c.Extension.…` is now `c.RunQueueApp.…`, and
   `JUPYTER_SERVER_NBMODEL_COLLABORATION_BACKEND` is now
   `JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND`. The old names are not read.
-- The JupyterLab setting `outputRecovery` has to be turned on again.
+- There is no `outputRecovery` setting, nor the route that switched it: the pages do not write the
+  outputs of a shared notebook. See [Who writes the outputs](#who-writes-the-outputs).
 - The old Loro snapshots, in the `nbmodel_loro` directory of Jupyter's data directory, are
   neither read nor deleted: a room starts again from its `.ipynb` file. Save the notebooks,
   stop the server and close the JupyterLab pages before switching.
@@ -121,9 +155,9 @@ There is nothing to move: its queue lived in the page. The commands have other n
 
 ### Renamed and replaced notebooks
 
-A notebook is known by its file id. The id follows a rename made in JupyterLab. A file
-overwritten in place, by a tool that writes into the same inode, keeps the id: it is taken
-for the same notebook, and the changes are merged into the open room.
+A notebook is known by its file id. The id follows a rename made in JupyterLab, of the notebook or of
+its folder. A file that is overwritten outside JupyterLab keeps the id: it is taken for the same
+notebook, and the changes are merged into the open room.
 
 If the file id extension was disabled, running a cell says so and queues nothing: a notebook would be
 known by its path only, and the one that takes its place would get its outputs and its results. Run
@@ -141,7 +175,10 @@ Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row
 - **When the server does not answer**, the cells are sent again with the same id until it does, and
   are queued once. The server refuses an id older than `epoch_lifetime`; the page then looks for the
   cells in the queue and the results. What is run next waits, until the answer is known or you choose
-  *Give up* in the notification.
+  *Give up* in the notification. *Give up* stops retries. A request already sent may first
+  reach the server after *Stop After Current Cell* and run then. Stop removes requests
+  waiting on the server at the instant it processes the command. Check the queue and
+  outputs before submitting the cells again.
 - **A full queue, or a kernel that was restarted meanwhile**: nothing is queued, and a notification
   says why. Nothing is sent again by itself.
 - **Inputs** are asked on every page that has the notebook open. The first answer is taken. It shows
@@ -222,6 +259,32 @@ does not delete its result. Stop the server and delete `results_dir` to be rid o
 Results already saved can still be seen, under the cell or in the panel, whatever kernel they came
 from. Nothing is run again by itself.
 
+*Put in the cell* is available only when the server confirms there is no later execution.
+Otherwise the dialog says *View only*. The page checks again before putting outputs in the cell.
+
+Each server keeps its own `runs.open-<id>` marker in `results_dir`. After writing the execution
+history, it records a clean stop in `runs.closed` and removes its own marker. If another marker
+is present at startup, the server logs a warning. **Use a separate results directory for each
+running server**, including servers with the same notebook root. Their default directories coincide.
+The markers detect overlapping sessions but the servers do not coordinate result or history
+writes. A separate `runs.held-*` marker keeps the latest view-only cutoff even if a different
+server writes its shutdown record last. Leave these markers in place.
+
+Marker locking was tested on local Linux storage. Tests simulate the writable file requirement
+of NFS and unavailable locks. If locking fails, results are still saved. A crash can leave a
+marker whose owner cannot be checked. To recover, stop every server using the directory,
+move `runs.closed` (if present) and the leftover `runs.open-*` markers out of it, then start
+one server. Results loaded during recovery stay view-only until they expire, including
+after further clean restarts. New runs can be applied as usual.
+
+Results loaded without a confirmed clean stop, with another server's marker, or with a damaged
+execution history are view-only. This includes upgrades from versions without shutdown records.
+The restriction survives later restarts. New executions are checked as usual once the history
+can be written again. On shutdown, a timeout writing results is logged and the server proceeds
+to save the Loro rooms and stop the kernels. Unsaved results may be lost. When setting a
+container's shutdown grace period, allow up to 35 seconds for the queue, then up to 30 seconds
+for rooms, plus time for kernel shutdown and any system writes already in progress.
+
 **When the notebook cannot be found or opened** while its cells run, for example because it was moved
 outside Jupyter, they run all the same, up to the last one. Their outputs are in the results, and
 are offered with *Show* under the cell, to who may read the notebook. A file that took the place of
@@ -231,7 +294,11 @@ the notebook gets none of them.
 
 | What you see | What to do |
 | --- | --- |
-| *Kept on the server* under a cell | The outputs did not reach the notebook. *Show* them, then *Put in the cell* |
+| *Kept on the server, not in this notebook* under a cell | The outputs did not reach the notebook, and reloading does not bring them. *Show* them, then *Put in the cell* |
+| *Did not come to this page. Reload it to see them* | The notebook on the server has the outputs, and this page does not. Reload the page. If they do not come then either, *Show* has them. *Put in the cell* writes them from this page, and they may then be in the notebook twice |
+| *Did not come to this page*, and nothing of reloading | The server does not know whether it could write the outputs into the notebook. *Show* has them. Look whether another page has them before *Put in the cell* |
+| *It is not known whether the cell shows the outputs of the last execution* | Only in a notebook that is not shared: the server could not give the result to compare them. *Show* has it, if it is kept |
+| *Did not come, and the server does not keep them any more* | The outputs are gone. Run the cell again if you need them |
 | A cell whose end is not known | Look at what it changed (files, variables) before running it again: it may have run in part or whole |
 | *being sent* that stays | The server does not answer. Keep the page open: the cells are sent once it is back. *Give up* in the notification to go on without them |
 | The queue is full | Nothing of that batch was queued. Run it again when there is room, or raise `max_queued_requests` |
@@ -240,28 +307,36 @@ the notebook gets none of them.
 | The page asks to be reloaded | It was away for longer than the history goes back. Copy what you typed meanwhile, then reload |
 | The cells do not start | Another program may use the kernel, which the panel says. Interrupt or restart the kernel if it hangs |
 
-### With the `outputRecovery` setting
+### Who writes the outputs
 
-It is off by default. When it is on, the open pages write the outputs in a shared notebook too, in case
-those of the server do not come. The server keeps every result: what is not written by a page is still
-under *Show*.
+In a shared notebook, only the server does. With the last of what a cell printed it writes into the
+state of the document, which is not saved in the `.ipynb`, which request that was. A page that has it
+has everything that came before, whoever cleared some of it since. Ten seconds after a page heard that
+a cell ended, if it does not have that, it asks the server whether the document has it there. If so,
+the page says under the cell that the outputs did not come. If not, it says nothing: the room was made
+again from the file, or is not open there any more. When the server tells something else later, so does
+the page. That
+the server could not write the outputs is said at once. When the
+server does not know whether it could, the page says so of the runs it saw end. It changes nothing on
+its own.
 
-- **A page writes only what it is sure of**: the last run of the cell, in a cell that nobody changed
-  since the page asked for the outputs, and that nobody cleared since the run started. After the server
-  was started again it is not known what ran last, and nothing is written.
-- **While a cell runs**, its outputs may show twice, or beside those of its run before, when several
-  pages write them at once.
-- **When it ended**, the pages that are open compare the cell with the result, and again when outputs or
-  a number come that are not those of the last run, as when a page that wrote them is connected again.
-  They put it right up to 5 times for each run. No page does if all of them were closed or opened since,
-  or saw the cell being cleared. To a page that was not connected, a run that it missed looks the same.
-- **Pages that lose the connection and write the same outputs** may, rarely, leave those of an earlier run
-  in the notebook, or show none that the notebook has. Open the notebook again to see what it has, or
-  run the cell again. The server still has the result of the last run.
-- **Outputs that were cleared may come back** when a page writes that did not hear of it: one that was
-  not connected, or was opened later. It cannot tell them from those that never came. The same goes for a
-  clear at the very moment the code clears them too.
-- **A result that the server fails to read** 10 times is left there, and the cell says so.
+*Put in the cell* writes the outputs, their number and whose they are from the page, in one change that
+the other pages get. The dialog may have been open for long, so the page asks the server first, which
+says in one answer whether the cell was run again, also when it does not keep that result any more. The
+page puts nothing, and says why, when the cell runs again or ran again since, when the outputs came
+meanwhile, when the cell is gone or cannot be changed, and when the server cannot tell, because it
+cannot be asked or does not keep these outputs any more. That the cell only waits to run again does not
+matter. If the page has lost the connection to the document at
+that moment, or the cell starts to run in it, the cell may show the outputs of both runs: clear it, or
+run it again.
+
+A page of a notebook that is not shared writes the outputs of the runs it sees. It offers those that
+came and went while it did not look. When such a notebook is opened, a cell that has the number of
+the last run and as much text is taken to have its outputs, although they may be those of a run
+before the kernel was restarted.
+
+What you do on a page is another matter: clearing outputs, *Put in the cell*, and running a cell that
+is empty, which clears it as in JupyterLab.
 
 ### What differs from JupyterLab's own execution
 
@@ -270,6 +345,8 @@ under *Show*.
 - A notebook that is not shared (`yjs` without `jupyter-collaboration`) gets its outputs from the
   page. Cells that ended while it was closed offer them under the cell. A display that another cell
   updates (`update_display`) after its own cell ended does not change there.
+- When no kernel is chosen in the dialog that asks for one, the cells do not run and keep what they show.
+  JupyterLab clears them, and goes on as if they had run.
 - IJulia 1.34 has no way to update a display from another cell, so that was tested with ipykernel only.
 
 #### Widgets
@@ -314,10 +391,15 @@ their [results](#run-queue-api) only.
 ### The Loro endpoints
 
 - `PUT /api/loro/session/{path}` answers `{"roomId", "fileId"?, "format": "json", "type": "notebook"}`.
-  `roomId` is the file id of `jupyter-server-fileid` when that extension runs (it is
-  then also returned as `fileId`), else an id derived from the path, which changes when
+  `roomId` is the file id of the notebook when `jupyter-server-fileid` runs (it is
+  then also returned as `fileId`; see [below](#the-notebook-file) for whose), else an id derived from the path, which changes when
   the notebook is renamed. `roomId` is the `document_id` of an execution request, which
   has to be a file id.
+- `POST /api/loro/session/{path}` requires write access to contents. Send the live room's
+  `roomId` and its Loro `frontiers` (an array of peer and counter pairs). A 204 confirms
+  the save. A 409 means the server could not confirm it.
+- `GET /api/loro/session/{path}?roomId=…` requires read access to contents. It returns
+  `saved`, the last modification time recorded when this room wrote the file, or null.
 - `GET /api/loro/ws/notebook/{roomId}` is the room's WebSocket, speaking the
   [loro-sync](https://github.com/datalayer/loro-sync) protocol. It is authenticated like
   any Jupyter WebSocket (`?token=` or the login cookie). Who may write `contents`
@@ -332,17 +414,94 @@ Jupyter's data directory, not the notebooks' folder): a client that reconnects a
 the room left memory merges what it holds instead of duplicating it, and reopening a
 notebook does not parse it again.
 
+**Save** (Ctrl+S) waits for the server to receive the current edits and save the live room.
+The page sends the version of the edits, without sending a copy of the notebook. The server
+waits up to five seconds for these edits. If saving cannot be confirmed, keep the page
+open, check the connection and notebook permissions, and try saving again. An automatic
+save by the same room updates JupyterLab's file metadata when it checks for changes.
+
+If the snapshot directory is full or unwritable, the server still tries to write the
+`.ipynb`. It keeps the room in memory past the idle timeout and retries the snapshot.
+Free space or fix permissions to let idle rooms leave memory. After a restart, the
+server may have to rebuild the room from the notebook. If a returning page has changes
+that the recovered history cannot account for, the server disconnects that page to
+avoid applying the same edits and outputs twice. This can also happen if someone
+changed the file while the room was closed. **Copy unsaved edits before reloading**,
+then compare them with the saved file.
+
+A full Jupyter data directory can also prevent Jupyter Server from writing its
+signature database, even when the notebook folder is writable. After two consecutive
+failures to save the notebook, each connected page gets a warning once until a save
+succeeds. Keep the page open and copy any unsaved edits. Check whether the file was
+deleted. If it still exists, check disk space and write permissions, then retry Ctrl+S.
+Unsaved edits can be lost when the server stops.
+
 A file changed outside its room (git, an editor, a script) is merged into the room
 cell by cell, by cell id: added cells are inserted, removed ones deleted, changed ones
 updated in place, and what was typed in the room meanwhile stays. The room is never
 replaced by the file. Open notebooks are checked every `loro_file_poll_interval`
 seconds (1 by default), and again whenever they are saved.
 
+Jupyter Server writes a notebook in place. When something reads it through the server at that
+moment, the server takes the half that is there for a damaged file: it renames it to
+`<name>.ipynb.invalid`, and puts the one of before the save back, or none. The room takes such a save
+for one that failed, and saves the notebook again. It renames and removes no file: `.invalid` stays, and
+you can delete it. As before every save, it first reads what is there, and merges what somebody else
+wrote.
+
+With the standard file contents manager, the room also checks the device and inode of an existing
+`.invalid` file. A replacement can have the same size and modification time. Other contents managers
+may only supply timestamps and size, in which case an indistinguishable replacement can be missed.
+
+Two things tell that a save was undone, within 5 seconds of it. Either an `.invalid` file with what was
+saved appears, whatever is in the place of the notebook by then. Or the notebook has the time and the
+content of before the save, and was not seen with the new one in between: so you can delete `.invalid` as
+soon as the notebook is there. Within those seconds, this cannot always be told from your own doing:
+
+- If you rename the notebook to exactly that name outside Jupyter, it comes back once, and `.invalid`
+  stays too. If you delete it after Jupyter Server moved it aside and left none, it comes back as well.
+- If you put the file of before the save back, with its time, within the second before the room looks, the
+  notebook is saved again over it.
+
+Later, it is you who did it. An older notebook that you put back then is merged as any other change, and
+the outputs of since are gone from the open notebook. As with any program that saves files, what is
+written between the look at the file and the save is lost: the contents API of Jupyter has no way to save
+only if nothing changed. When there is no file for a moment and another notebook is put there outside
+Jupyter, it is merged with what the room has.
+
+Loro uses a separate `ArbitraryFileIdManager` from `jupyter-server-fileid` for each server root.
+Its index is `file_ids.db` in the extension's directory under Jupyter's data directory. On first use,
+existing canonical path IDs from the default server manager are imported for that root. Use the
+`fileId` returned by the Loro session or `GET /api/run-queue/v1/documents?path=…` for the queue.
+The server's own `/api/fileid` can return a different ID. Yjs continues to use the server's index.
+
+A Jupyter rename moves the IDs of the notebook or folder and its children, retiring old IDs at the
+destination even if the source has never been opened. Outside Jupyter, moving a file to a new path
+makes it a different notebook. The room for `.invalid` is separate. Repeated separators and `.`
+components in an API path refer to the same room. Paths containing a `..` component or a backslash
+are unsupported. Use one path to a file when working with symbolic or hard links.
+
+When the ID index is locked or cannot be updated, Jupyter file operations can still complete.
+The server queues the index changes in memory and retries them in order on the next lookup or
+file operation. The affected paths are unavailable to rooms until the index catches up. Resolve
+the storage problem before shutting down. Pending index changes do not survive a restart.
+During a lock the API can return HTTP 503 (`index_unavailable`). The page retries queue
+requests and retries opening a notebook up to three times. If the lock persists, check the
+server log for the index location and reopen the notebook once the lock is released.
+
+If the server cannot open `file_ids.db` at startup because it is corrupt or unwritable, it logs
+the path and assigns fresh in-memory IDs. Earlier results and room snapshots are not associated with the temporary IDs, and those for temporary
+IDs cannot be recovered through the notebook after a restart. The server leaves the original
+index in place. Stop all servers sharing it before repairing permissions or moving a damaged
+index aside. Check notebook contents before reusing an old index if files changed paths.
+
 A Loro document holds every value it ever had: ten runs of a cell that shows an image are ten
 images. When a room is larger than `loro_history_limit`, and most of it is history, it starts
 again from a recent version. The history goes to files for up to `result_lifetime`. A page that
-was disconnected meanwhile catches up from them. If it was also edited meanwhile, its edits are
-merged cell by cell and it asks to be reloaded; if the files are gone, they are not merged.
+was disconnected meanwhile catches up from them. If the server says your offline edits
+are in the notebook, reload the page. Pasting the edits again could duplicate them.
+If the history files are gone, the server cannot merge those edits. Copy them before
+reloading and compare them with the reopened notebook.
 
 ### In JupyterLab
 
@@ -396,7 +555,7 @@ changed, and they are back with `yjs`.
 | `min_free_bytes` | 2 GB | Space left free on the disk of the results |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
 | `loro_save_delay` | `1.0` | Seconds of quiet before a room is saved to its file |
-| `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks at save only |
+| `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks only when it is saved, and just after |
 | `loro_output_flush_interval` | `0.016` | Least time between two updates carrying a running cell's outputs; `0` sends one per turn of the event loop |
 | `loro_history_limit` | 32 MiB | Size of a Loro room above which its history is cut; `0` keeps it all |
 | `loro_history_lag` | `60.0` | Seconds of history kept in the room for the pages connected to it when its history is cut |
@@ -431,20 +590,11 @@ jupyter labextension list
 
 ### Existing notebooks stop receiving live outputs
 
-With the Yjs backend only.
-
----
-
-![Work in progress](https://img.shields.io/badge/%E2%9A%A0%EF%B8%8F-Work%20in%20progress-E67E22?style=for-the-badge&labelColor=A0522D)
-
-Outputs are saved by the server and never appear in the notebook: the
-collaborative history of that document carries updates the browser cannot
-integrate.
-
-[**Reconciliation**](https://jupyter-server-nbmodel.datalayer.tech/output-reconciliation) explains what was
-found, what writes the outputs in each mode, and the `outputRecovery` setting that works around it.
-
----
+With the Yjs backend only. The server saves the outputs, and the pages do not get them, not even once
+they are reloaded: the collaborative history of the document has updates that the browser cannot
+integrate. The outputs are in the `.ipynb` file, and in the results under *Show*. Upstream's page on
+[reconciliation](https://jupyter-server-nbmodel.datalayer.tech/output-reconciliation) tells how to find
+out and what to do. The `outputRecovery` setting that it names is gone here.
 
 ## How it works
 
@@ -481,7 +631,7 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 
 | Route | |
 | --- | --- |
-| `GET /kernels/{kernel}/queue?document_id=` | The requests of a notebook that run or wait, the `generation` of the kernel and the `epoch` to make operation ids with |
+| `GET /kernels/{kernel}/queue?document_id=[&changes=1]` | The requests of a notebook that run or wait, the `generation` of the kernel and the `epoch` to make operation ids with |
 | `POST /kernels/{kernel}/batches` | Queue up to 500 cells, all or none: `{document_id, generation, batch_id, cells: [{cell_id, code, tags?, record_timing?}]}` |
 | `GET /kernels/{kernel}/batches/{batch_id}?document_id=` | How that was answered |
 | `DELETE /kernels/{kernel}/queued/{request}?document_id=&generation=` | Take one request out before it starts |
@@ -491,7 +641,7 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
 | `POST /kernels/{kernel}/requests/{request}/input` | Answer the input a request waits for, once: `{document_id, generation, input_id, value}` |
 | `GET /kernels/{kernel}/operations/{operation_id}?document_id=` | How that was answered |
 | `GET /kernels/{kernel}/results/{request}?document_id=` | State, outputs and execution number of a request |
-| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from. `latest=1` lists the last one of each cell, and the last one the kernel was given when that is another; `request_id=` (repeated) and `batch_id=` choose some |
+| `GET /documents/{document}/results[/{request}]` | The results kept for a notebook, whatever kernel they came from. `latest=1` lists the last one of each cell, and the last one the kernel was given when that is another, each with `in_document`: whether the open document says that it has its outputs, `null` when it is not open or not shared, or could not be read, which `document_unread` says. The answer about one request says with `superseded` whether its cell was run again since, or that this cannot be told. `now` is the time of the server, as in `ended`; `request_id=` (repeated) and `batch_id=` choose some |
 | `GET /documents?path=` | The `document_id` of a notebook |
 
 - `batch_id` and `operation_id` are `<epoch>.<8 to 64 letters, digits, - or _>`. Sent again, they
@@ -504,14 +654,9 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   notebooks on the kernel. One tagged `raises-exception` skips nothing.
 - A notebook without a file id is answered `409` (`no_file_id`): nothing is queued.
 - `delivered` says that the kernel was given a request. Its cell keeps its outputs until then.
-- `time` is the clock of the server when it answered, to compare with when a request `started`.
-- The answer about one result says with `is_latest` whether nothing ran in the cell since. It is false
-  when that is not sure: for all that ran before the server was started, and once the last result of
-  the cell is not kept any more.
 - `changed_by` is the last operation that edited a request or took it out, if any. It is still there
-  when the operation itself is not known any more.
-- `clears` counts how often the code of a request cleared its outputs, and `emptied` how often the
-  notebook had some then.
+  when the operation itself is not known any more. The queue says it only with `changes=1`.
+- `clears` counts how often the code of a request cleared its outputs.
 - An input that could not be given to the kernel is answered `500` (`input_not_sent`), and can be
   answered again.
 - Each request of the queue has the first 16 digits of the SHA-256 of its code as `code_digest`, to
@@ -525,6 +670,12 @@ Clients queue cells, and take them out again, under `/api/run-queue/v1`:
   notebook went away before it ran), `skipped` (after a failure) or `lost` (it was sent, and what
   became of it is not known). A lost request is never run again by itself.
 - `outputs_incomplete` says that the kernel did not confirm the end of the outputs.
+- `outputs_count` is how many outputs the kept result has: what a stream got in a row is one.
+  `outputs_length` is how long the text of its streams is, as a terminal shows it, in units of UTF-16.
+  The notebook has as much when the server could write it (`document_updated`), until somebody clears it.
+- `accepted` in the queue is how many requests of this notebook the kernel got since it started, and
+  `last_seq` the number of the last one from any notebook. With them a client notices one that came
+  and went between two looks.
 - `outputs=all`, `errors` or `none` says which outputs the results come with.
 - Reading a result does not consume it. Results are written to `results_dir`, readable by their
   owner only, and are still there after the server restarts. They hold the outputs, and the first

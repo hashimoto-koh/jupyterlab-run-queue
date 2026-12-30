@@ -39,8 +39,11 @@ export interface IRequest {
   cell_id: string;
   seq: number;
   version: number;
-  /** The operation that last edited it, or took it out. */
-  changed_by?: string;
+  /**
+   * The operation that last edited it, or took it out. The queue says it only
+   * when asked.
+   */
+  changed_by?: string | null;
   state: RequestState;
   /**
    * Whether the kernel was given it: what its cell showed is gone from then on.
@@ -58,8 +61,10 @@ export interface IQueue {
   generation: string;
   epoch: string;
   revision: number;
-  /** When it was read, by the clock of the server: see `started` of a result. */
-  time: number;
+  /** The number of the last request that the kernel got, from any notebook. */
+  last_seq: number;
+  /** How many requests of this notebook were ever queued in this generation. */
+  accepted: number;
   other_execution_active: boolean;
   /** When the server stops the kernel by itself; null if it does not. */
   idle_shutdown?: IIdleShutdown | null;
@@ -87,6 +92,7 @@ export interface IEditedCell extends ISeenCell {
 
 /** An execution whose result the server does not keep any more. */
 export interface IExpired {
+  in_document?: boolean | null;
   request_id: string;
   cell_id: string;
   /** too_old, kernel_limit or total_limit. */
@@ -101,21 +107,28 @@ export interface IResult extends IRequest {
   detail: string | null;
   execution_count: number | null;
   document_updated: boolean | null;
+  /**
+   * Whether the shared document has its outputs, or had them until they were
+   * cleared; null when the server cannot tell. Only the last results say it.
+   */
+  in_document?: boolean | null;
   outputs_incomplete: boolean;
+  /** How many outputs it has; a result of an older server does not say. */
+  outputs_count?: number;
+  /** How long the text is that its streams show. */
+  outputs_length?: number;
   /** How often the code cleared its outputs; an older server does not say. */
   clears?: number;
-  /** How often that took outputs out of the notebook. */
-  emptied?: number;
-  /**
-   * Whether nothing ran in its cell since, for sure. Only in the answer about
-   * one request, and true when the answer left the server.
-   */
-  is_latest?: boolean;
   started: number | null;
   ended: number | null;
   /** Why the server has it in memory only: low_space or write_failed. */
   save_problem?: string | null;
   outputs?: any[];
+  /**
+   * Whether its cell was run again since, or that cannot be told. Only the
+   * answer about one result says it.
+   */
+  superseded?: boolean;
   input?: { prompt: string; password: boolean };
 }
 
@@ -180,8 +193,12 @@ export class QueueClient {
     return answer.document_id;
   }
 
-  queue(kernelId: string): Promise<IQueue> {
-    return this._get(['kernels', kernelId, 'queue']);
+  /** @param changes Whether to tell what changed each request last */
+  queue(kernelId: string, changes = false): Promise<IQueue> {
+    return this._get(
+      ['kernels', kernelId, 'queue'],
+      changes ? { changes: '1' } : {}
+    );
   }
 
   submit(
@@ -243,7 +260,14 @@ export class QueueClient {
    * The last execution of each cell, the last one that the kernel was given
    * when that is another, and those that are not kept any more.
    */
-  latest(): Promise<{ results: IResult[]; expired?: IExpired[] }> {
+  latest(): Promise<{
+    results: IResult[];
+    expired?: IExpired[];
+    /** The time of the server. */
+    now: number;
+    /** Whether the shared document could not be read, and may be later. */
+    document_unread?: boolean;
+  }> {
     return this._get(['documents', this.documentId, 'results'], {
       latest: '1'
     });

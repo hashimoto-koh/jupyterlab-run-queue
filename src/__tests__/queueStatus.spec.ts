@@ -73,6 +73,24 @@ describe('what a refusal says', () => {
     expect(describeRefusal(refused(reason))).toMatch(text);
   });
 
+  it.each([1, 2, 10000])(
+    'fits both warnings for %i unconfirmed cells',
+    count => {
+      const message = describeRefusal({
+        ...refused('unconfirmed'),
+        cells: Array(count).fill('A')
+      });
+      expect(message.length).toBeLessThanOrEqual(140);
+      expect(message).toContain(
+        count === 1 ? '1 cell was' : `${count} cells were`
+      );
+      expect(message).toContain('Check outputs before rerunning.');
+      expect(message).toContain(
+        'Requests can arrive after Stop After Current Cell.'
+      );
+    }
+  );
+
   it('nothing to a user who gave up or closed the notebook', () => {
     expect(describeRefusal(refused('discarded'))).toBe('');
     expect(describeRefusal(refused('closed'))).toBe('');
@@ -93,6 +111,17 @@ describe('what a change of the queue says', () => {
       text: expect.stringMatching(text),
       done: true
     });
+  });
+
+  it('of a stop tells no more than is known', () => {
+    const some = { requests: ['1'], isPartial: true as const };
+    expect(describeChange('stop', some).text).toMatch(
+      /^The waiting cells were/
+    );
+    const none = { requests: [], isPartial: true as const };
+    expect(describeChange('stop', none).text).toBe(
+      'It is not known whether this took any cell out of the queue.'
+    );
   });
 
   it.each([

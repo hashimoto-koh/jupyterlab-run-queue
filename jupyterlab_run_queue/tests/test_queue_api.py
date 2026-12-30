@@ -9,6 +9,7 @@ executions are read from it, not from what the server says of them.
 """
 
 import asyncio
+import functools
 import hashlib
 import json
 import uuid
@@ -57,15 +58,19 @@ async def test_a_removed_cell_does_not_run_and_keeps_its_outputs(open_client, in
     assert (result["state"], result["document_updated"]) == ("succeeded", True)
     assert client.ran() == "AC"
     await until(lambda: client.saved("C") == ("C\n", 2))
-    assert client.saved("A") == ("A\n", 1)
-    assert client.saved("B") == ("old\n", 17)
+    assert await until(lambda: client.saved("A")) == ("A\n", 1)
+    assert await until(lambda: client.saved("B")) == ("old\n", 17)
     assert (await client.queue())["requests"] == []
     # Read as often as wanted, by the kernel or by the document.
     by_document = ("documents", client.document_id, "results")
     for request_id in (a, b, c):
         first = await client.ended(request_id)
         assert await client.result(request_id) == first
-        assert await client.call("GET", *by_document, request_id) == first
+        assert await client.call("GET", *by_document, request_id) == {
+            **first,
+            # One that did not run is not the last of its cell.
+            "superseded": first["started"] is None,
+        }
     listed = (await client.call("GET", *by_document))["results"]
     assert [r["request_id"] for r in listed] == [b, a, c] or [r["request_id"] for r in listed] == [
         a,
@@ -104,7 +109,8 @@ async def test_removing_against_the_worker(open_client, interruptions, barrier, 
     assert client.ran() == expected + "D"
     kept = {"A", "B", "C"} - set(expected)
     await until(lambda: client.saved("D") == ("D\n", len(expected) + 1))
-    assert all(client.saved(cell_id) == ("old\n", 17) for cell_id in kept)
+    for cell_id in kept:
+        assert await until(functools.partial(client.saved, cell_id)) == ("old\n", 17)
     assert interruptions == []
 
 
@@ -170,7 +176,7 @@ async def test_two_notebooks_of_a_kernel_know_nothing_of_each_other(open_client)
     await second.ended(other)
     assert first.ran() == "13"
     await until(lambda: second.saved("A") == ("3\n", 2))
-    assert first.saved("A") == ("1\n", 1)
+    assert await until(lambda: first.saved("A")) == ("1\n", 1)
 
 
 async def test_a_document_is_reached_through_its_own_kernel(open_client, raw_fetch):
@@ -275,7 +281,7 @@ async def test_changing_the_queue_takes_the_right_to_write(open_client, denied):
     assert (await client.result(b, ok=False))[0] == 403
     denied.clear()
     assert (await client.ended(b))["document_updated"] is True
-    assert client.saved("B") == ("B\n", 2)
+    assert await until(lambda: client.saved("B")) == ("B\n", 2)
 
 
 async def test_a_stop_sent_again_leaves_what_was_queued_since(open_client, interruptions):
@@ -294,7 +300,7 @@ async def test_a_stop_sent_again_leaves_what_was_queued_since(open_client, inter
     assert (await client.ended(a))["state"] == "succeeded"
     assert (await client.ended(d))["state"] == "succeeded"
     assert client.ran() == "AD"
-    assert client.saved("B") == ("old\n", 17)
+    assert await until(lambda: client.saved("B")) == ("old\n", 17)
     assert interruptions == []
 
 
@@ -319,7 +325,7 @@ async def test_a_restart_ends_the_requests_and_takes_new_ones(open_client, raw_f
     assert client.ran() == "AN"
     # The cell the restart stopped is not shown as running.
     await until(lambda: client.saved("B") == ("N\n", 1))
-    service_cell = json.loads(client.root.joinpath(client.path).read_text())["cells"][0]
+    service_cell = (await until(client.cells))[0]
     assert "jupyterlab_run_queue" not in service_cell["metadata"]
 
 
@@ -332,7 +338,7 @@ async def test_results_outlive_their_kernel(open_client, raw_fetch):
 
     assert (await client.queue(ok=False))[0] == 404
     kept = await client.call("GET", "documents", client.document_id, "results", request_id)
-    assert kept == result
+    assert kept == {**result, "superseded": False}
     assert kept["outputs"] == [{"output_type": "stream", "name": "stdout", "text": "A\n"}]
 
 
@@ -359,7 +365,7 @@ async def test_a_document_that_does_not_open_does_not_hold_the_kernel(
     assert (result["state"], result["document_updated"]) == ("succeeded", False)
     assert result["outputs"][0]["text"] == "A\n"
     await until(lambda: client.saved("B") == ("B\n", 2))
-    assert client.saved("A") == ("old\n", 17)
+    assert await until(lambda: client.saved("A")) == ("old\n", 17)
 
 
 async def test_the_older_routes_share_the_queue(open_client):
@@ -411,47 +417,114 @@ async def test_the_oldest_results_make_room_for_the_new_ones(open_client, stack,
     assert (status, answer["reason"], answer["cause"]) == (410, "result_expired", "kernel_limit")
 
 
-async def test_a_result_tells_whether_its_cell_ran_again(open_client, stack, monkeypatch):
+async def test_the_server_knows_what_ran_last_in_a_cell(open_client, stack, monkeypatch):
     client = await open_client("A", "B")
     other = await open_client("A", path="other.ipynb", kernel_id=client.kernel_id)
 
-    async def latest(*request_ids, of=client):
-        answers = []
-        for request_id in request_ids:
-            path = ("documents", of.document_id, "results", request_id)
-            by_document = await of.call("GET", *path)
-            by_kernel = await of.result(request_id)
-            assert by_document["is_latest"] is by_kernel["is_latest"]
-            answers.append(by_kernel["is_latest"])
-        return answers
+    def latest(*request_ids):
+        return [stack.is_latest(request_id) for request_id in request_ids]
 
     first, b, last = await client.submit(("A", "1"), ("B", "2"), ("A", gate("a")))
     await client.ended(b)
     await until(lambda: client.ran() == "a")
     # The last one runs, and what it prints is that of the cell.
-    assert (await client.result(last))["is_latest"] is True
-    assert await latest(first, b) == [False, True]
+    assert latest(first, b, last) == [False, True, True]
     # What waits, and is taken out, changes nothing.
     (waits,) = await client.submit(("B", "3"))
-    assert (await client.result(waits))["is_latest"] is False
+    assert latest(waits) == [False]
     await client.remove(waits)
     client.release()
     await client.ended(last)
-    assert await latest(first, b, last, waits) == [False, True, True, False]
+    assert latest(first, b, last, waits) == [False, True, True, False]
 
     # A cell with the same id in another notebook is another cell.
     (elsewhere,) = await other.submit(("A", "4"))
     await other.ended(elsewhere)
-    assert await latest(last) == [True]
-    assert await latest(elsewhere, of=other) == [True]
+    assert latest(last, elsewhere) == [True, True]
 
     # Once the last one is forgotten, nobody knows of those before it.
     monkeypatch.setattr(stack.store, "max_kernel_bytes", 5000)
     big = [(await client.submit((cell, "print('x' * 3000)")))[0] for cell in "AB"]
     await client.ended(big[1])
-    assert await latest(big[1]) == [True]
-    assert not stack.is_latest(big[0])
-    assert not stack.is_latest(last)
+    assert latest(big[1], big[0], last) == [True, False, False]
+
+
+async def test_a_page_is_told_which_runs_its_document_has(open_client, jp_serverapp):
+    """What does not come to a page then is on its way, and lost otherwise."""
+    client = await open_client("A", "B")
+    first, b = await client.submit(("A", "print('a')"), ("B", "print('b')"))
+    await client.ended(b)
+    results = ("documents", client.document_id, "results")
+
+    async def told():
+        listed = (await client.call("GET", *results, latest=1))["results"]
+        return {r["cell_id"]: r["in_document"] for r in listed}
+
+    assert await told() == {"A": True, "B": True}
+
+    # The one before is not the last one written there.
+    (again,) = await client.submit(("A", "print('c')"))
+    await client.ended(again)
+    listed = (await client.call("GET", *results))["results"]
+    assert {r["request_id"]: r["in_document"] for r in listed} == {
+        first: False,
+        b: True,
+        again: True,
+    }
+
+    # Nobody has it open, and it is not opened to look.
+    service = jp_serverapp.web_app.settings["run_queue_loro_service"]
+    assert await service.server.evict("notebook", client.document_id)
+    assert await told() == {"A": None, "B": None}
+    assert service.server.get_room("notebook", client.document_id) is None
+
+
+async def test_a_page_is_told_when_the_document_could_not_be_read(open_client, stack, monkeypatch):
+    """That is not the same as a notebook that nobody shares."""
+    client = await open_client("A")
+    (request_id,) = await client.submit(("A", "1"))
+    await client.ended(request_id)
+    results = ("documents", client.document_id, "results")
+    assert (await client.call("GET", *results))["document_unread"] is False
+
+    async def never(*_):
+        await asyncio.Event().wait()
+
+    resolver = stack._ExecutionStack__resolver
+    monkeypatch.setattr(resolver, "last_runs", never)
+    monkeypatch.setattr("jupyterlab_run_queue.execution_stack.LOOK_TIMEOUT", 0.05)
+    listed = await client.call("GET", *results)
+    assert listed["document_unread"] is True
+    assert [r["in_document"] for r in listed["results"]] == [None]
+
+
+async def test_a_result_tells_whether_its_cell_ran_again(open_client, stack, monkeypatch):
+    """Before it is put in the cell: in the same answer, whatever is forgotten."""
+    client = await open_client("A", "B")
+    results = ("documents", client.document_id, "results")
+
+    async def told(request_id):
+        return (await client.call("GET", *results, request_id, outputs="none"))["superseded"]
+
+    first, b = await client.submit(("A", "1"), ("B", "2"))
+    await client.ended(b)
+    assert [await told(first), await told(b)] == [False, False]
+    # One that waits, and is taken out, changes nothing.
+    running, waits = await client.submit(("B", gate("b")), ("A", "3"))
+    await until(lambda: client.ran() == "b")
+    assert [await told(first), await told(b)] == [False, True]
+    await client.remove(waits)
+    client.release()
+    await client.ended(running)
+    assert [await told(first), await told(b), await told(running)] == [False, True, False]
+
+    # Nor does it help to forget the later one, and that it was forgotten.
+    store = stack.store
+    store._forget(store._entries[running], "kernel_limit")
+    assert [await told(first), await told(b)] == [False, True]
+    store._drop_expired(store._expired[running])
+    assert store.expired(client.document_id) == []
+    assert [await told(first), await told(b)] == [False, True]
 
 
 async def test_the_results_a_page_asks_for(open_client):
@@ -524,3 +597,37 @@ async def test_the_queue_says_when_the_server_stops_an_idle_kernel(
     spec = manager.get_kernel(client.kernel_id).kernel_spec
     monkeypatch.setattr(spec, "metadata", {"cull_idle_timeout": 60})
     assert (await client.queue())["idle_shutdown"]["seconds"] == 60
+
+
+@pytest.mark.parametrize(
+    ("code", "count", "length"),
+    [
+        ("pass", 0, 0),
+        ("for i in range(3): print(i, flush=True); time.sleep(0.05)", 1, 6),
+        ("print('a'); print('b', file=sys.stderr); display(1); display(1); print('c')", 5, 6),
+        ("print('a', flush=True); clear_output(); print('bc')", 1, 3),
+        # What a terminal shows, in units of UTF-16.
+        ("for i in range(9, 12): print(f'\\r{i} \U0001f40d', end='', flush=True)", 1, 5),
+    ],
+)
+async def test_a_result_tells_how_much_the_notebook_has(open_client, code, count, length):
+    client = await open_client("A")
+    imports = "import sys, time\nfrom IPython.display import clear_output\n"
+    (a,) = await client.submit(("A", imports + code + "\nopen('ran', 'w').close()"))
+
+    result = await client.ended(a)
+    assert (result["outputs_count"], result["outputs_length"]) == (count, length)
+
+    def saved():
+        cells = client.cells()
+        if cells is None:
+            return False
+        (cell,) = [c for c in cells if c["id"] == "A"]
+        text = "".join("".join(output.get("text", "")) for output in cell["outputs"])
+        return (
+            cell["execution_count"] == 1
+            and len(cell["outputs"]) == count
+            and len(text.encode("utf-16-le")) // 2 == length
+        )
+
+    await until(saved)

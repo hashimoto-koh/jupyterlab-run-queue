@@ -5,12 +5,21 @@
 """The states of the queue, without a kernel or a server."""
 
 import json
+import uuid
 
 import pytest
 from traitlets import TraitError
 
 from jupyterlab_run_queue.extension import RunQueueApp
-from jupyterlab_run_queue.run_queue import Cell, KernelQueue, Limits, QueueError, Seen
+from jupyterlab_run_queue.result_store import ResultStore
+from jupyterlab_run_queue.run_queue import (
+    Cell,
+    KernelQueue,
+    Limits,
+    QueueError,
+    Seen,
+    wall_time,
+)
 
 
 class Clock:
@@ -125,7 +134,7 @@ def test_a_request_tells_what_changed_it_last(queue, clock):
         queue.edit("doc", names[name], queue.generation, changes)
 
     def told():
-        return [r.summary().get("changed_by") for r in (a, b, c, d)]
+        return [r.result()["changed_by"] for r in (a, b, c, d)]
 
     assert told() == [None] * 4
     edit("edit", "x", a, b, c)
@@ -142,6 +151,10 @@ def test_a_request_tells_what_changed_it_last(queue, clock):
             [(Seen("id-0", {a.request_id: 1}), "z", None)],
         )
     assert told()[0] == names["edit"]
+    # The queue is read often, and tells it only when asked.
+    waiting = [names["edit"], names["again"], None]
+    assert [r["changed_by"] for r in queue.view("doc", changes=True)["requests"]] == waiting
+    assert not any("changed_by" in r for r in queue.view("doc")["requests"])
 
     queue.claim()
     queue.stop_after_current("doc", names["stop"], queue.generation)
@@ -240,19 +253,32 @@ def test_a_generation_ends_with_its_requests(queue, sent, state):
         queue.check_generation(queue.generation)
 
 
+def test_a_view_tells_of_a_request_that_came_and_went(queue):
+    submit(queue, "a", document="other")
+    empty = queue.view("doc")
+    submit(queue, "b", "c")
+    queue.finish(queue.claim(), "succeeded")
+    queue.finish(queue.claim(), "failed")
+
+    view = queue.view("doc")
+
+    assert view["requests"] == empty["requests"] == []
+    assert (empty["accepted"], empty["last_seq"]) == (0, 1)
+    assert (view["accepted"], view["last_seq"]) == (2, 3)
+    assert queue.view("other")["accepted"] == 1
+
+
 def test_a_view_tells_nothing_of_the_other_documents(queue):
     submit(queue, "secret = 1", document="other")
     submit(queue, "\n  shown = 1\nnot_shown = 2")
     before = queue.view("doc")
-    request = queue.claim()
+    queue.claim()
 
     view = queue.view("doc")
 
     assert before["other_execution_active"] is False
     assert view["other_execution_active"] is True
     assert view["revision"] > before["revision"]
-    # By the clock that the start of a request is told by.
-    assert before["time"] <= request.started <= view["time"]
     assert [(r["state"], r["excerpt"], r["seq"]) for r in view["requests"]] == [
         ("queued", "shown = 1", 2)
     ]
@@ -334,3 +360,32 @@ def test_a_request_that_ended_does_not_hold_its_code(queue, how):
     assert {k: asked.result()[k] for k in described} == described
     assert described["excerpt"] == "first = 1"
     assert queue._code_bytes == sum(len(c) for c in codes(queue))
+
+
+def test_the_clock_of_the_server_may_be_set_back(queue, monkeypatch):
+    """What runs later has a later time: it is how the last run of a cell is told."""
+    import time
+
+    submit(queue, "a", "a")
+    now = wall_time() + 1000
+    times = []
+    for shift in (0, -5):
+        monkeypatch.setattr(time, "time", lambda shift=shift: now + shift)
+        request = queue.claim()
+        queue.finish(request, "succeeded")
+        times += [request.started, request.ended]
+    times.append(wall_time())
+    assert times == sorted(set(times))
+
+
+def test_the_clock_may_be_set_back_between_two_servers(tmp_path, monkeypatch):
+    """The last run of a cell is that of the later server."""
+    import time
+
+    ended = wall_time() + 5000
+    meta = {"format": 1, "request_id": str(uuid.uuid4()), "document_id": "doc", "ended": ended}
+    (tmp_path / f"{meta['request_id']}.json").write_text(json.dumps(meta) + "\n[]")
+    monkeypatch.setattr(time, "time", lambda: ended - 1000)
+    store = ResultStore(tmp_path)
+    assert [r["request_id"] for r in store.of_document("doc")] == [meta["request_id"]]
+    assert wall_time() > ended

@@ -113,7 +113,7 @@ class _StreamState:
     #: ``clear_output(wait=True)``: what is shown goes when the next output comes.
     clear_next: bool = False
     #: Called when the outputs of the execution are cleared.
-    on_clear: t.Callable[[bool], None] | None = None
+    on_clear: t.Callable[[], None] | None = None
 
     def reset(self, name: str = "", text: str = "") -> None:
         self.name = name
@@ -237,8 +237,8 @@ def _output_hook(
             _clear_outputs(outputs, cell, stream_state)
         outputs.append(output)
         if cell is not None:
-            last_output = cell.last_output()
             if msg_type == "stream":
+                last_output = cell.last_output()
                 if last_output is not None and last_output.get("name") != output["name"]:
                     last_output = None
 
@@ -246,9 +246,8 @@ def _output_hook(
                     stream_state.reset(output["name"])
                 elif stream_state.name != output["name"]:
                     # The cell already carries this stream although this hook
-                    # has not written it: a resumed execution, or the browser
-                    # recovery. Continue that text instead of starting a
-                    # second output beside it.
+                    # has not written it: a resumed execution. Continue that
+                    # text instead of starting a second output beside it.
                     stream_state.reset(output["name"], _stream_text(last_output["text"]))
 
                 prior_stream_text = stream_state.text
@@ -282,12 +281,7 @@ def _output_hook(
                 # Any other output ends the stream; the next one starts a new
                 # output rather than writing into this one.
                 stream_state.reset()
-                # Pending HTTP reconciliation may have inserted this complete
-                # non-stream output before the shared document update reaches
-                # the server. Avoid persisting the same execute_result/error
-                # twice.
-                if last_output != dict(output):
-                    cell.append_output(output)
+                cell.append_output(output)
     elif msg_type == "clear_output":
         if msg["content"].get("wait", False):
             stream_state.clear_next = True
@@ -301,11 +295,10 @@ def _clear_outputs(
     outputs.clear()
     stream_state.reset()
     stream_state.clear_next = False
-    emptied = cell is not None and cell.output_count() > 0
     if cell is not None:
         cell.clear_outputs()
     if stream_state.on_clear is not None:
-        stream_state.on_clear(emptied)
+        stream_state.on_clear()
 
 
 def _stdin_hook(kernel_id: str, request_id: str, pending_input: PendingInput, msg: dict) -> None:
@@ -532,6 +525,9 @@ class _GuardedCell:
     def set_execution_state(self, state: str) -> None:
         self._do("set_execution_state", None, state)
 
+    def set_last_run(self, request_id: str) -> None:
+        self._do("set_last_run", None, request_id)
+
     def set_metadata(self, key: str, value: t.Any) -> None:
         self._do("set_metadata", None, key, value)
 
@@ -625,6 +621,16 @@ async def _execute_in_cell(
     outputs = progress.setdefault("outputs", [])
     state = _StreamState()
 
+    def finish(timing: dict[str, str] | None = None) -> None:
+        """Nothing more is written. That is the last of it, for the pages to see."""
+        cell.set_execution_state("idle")
+        if timing is not None:
+            cell.set_metadata("execution", timing)
+        cell.delete_metadata(EXECUTION_METADATA)
+        request_id = (metadata or {}).get("request_id")
+        if request_id:
+            cell.set_last_run(request_id)
+
     def start() -> None:
         """The kernel has the code: what the cell showed is gone."""
         on_sent()
@@ -716,22 +722,19 @@ async def _execute_in_cell(
         # Lost, or given up on: do not leave the cell shown as running.
         if progress.get("document_updated"):
             with cell.transaction():
-                cell.set_execution_state("idle")
-                cell.delete_metadata(EXECUTION_METADATA)
+                finish()
         raise
     reply_content = reply["content"]
     if cell is not None:
         execution_end_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with cell.transaction():
             cell.set_execution_count(reply_content.get("execution_count"))
-            cell.set_execution_state("idle")
-            cell.delete_metadata(EXECUTION_METADATA)
-            if metadata and metadata.get("record_timing", False):
-                if reply_content["status"] == "ok":
-                    time_info["shell.execute_reply"] = execution_end_time
-                else:
-                    time_info["execution_failed"] = execution_end_time
-                cell.set_metadata("execution", time_info)
+            is_timed = bool(metadata and metadata.get("record_timing", False))
+            if is_timed:
+                is_ok = reply_content["status"] == "ok"
+                key = "shell.execute_reply" if is_ok else "execution_failed"
+                time_info[key] = execution_end_time
+            finish(time_info if is_timed else None)
         progress["document_updated"] = cell.written
         _emit(
             event_type="execution_end",

@@ -20,7 +20,10 @@ from jupyter_server.base.websocket import WebSocketMixin
 from loro_sync.protocol import KIND_NOTEBOOK
 from loro_sync.rooms import tornado_handler
 
+from jupyterlab_run_queue.file_ids import IndexUnavailableError, notebook_path
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.queue_handlers import answers_queue_errors
+from loro import ID
 
 if t.TYPE_CHECKING:
     from jupyterlab_run_queue.loro_service import LoroRoomService
@@ -49,12 +52,15 @@ def room_websocket_handler(service: LoroRoomService) -> type:
         async def get(self, *args: t.Any, **kwargs: t.Any) -> None:
             return await super().get(*args, **kwargs)
 
-        def open(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        async def open(self, *args: t.Any, **kwargs: t.Any) -> None:
             # Frames are small and frequent (keystrokes, output chunks): left
             # to Nagle's algorithm they wait for the peer's delayed ACK, tens
             # of milliseconds each.
             self.set_nodelay(True)
-            return super().open(*args, **kwargs)
+            try:
+                await super().open(*args, **kwargs)
+            except IndexUnavailableError:
+                self.close(1013, "Notebook index busy")
 
         def log_exception(self, typ: t.Any, value: t.Any, tb: t.Any) -> None:
             # Tornado's log has the address of the request, token included.
@@ -73,9 +79,47 @@ class LoroSessionHandler(APIHandler):
         super().initialize(*args, **kwargs)
         self._service = service
 
+    @tornado.web.authenticated
+    @authorized(action="read")
+    @answers_queue_errors
+    async def get(self, path: str) -> None:
+        """Identify the last disk write made by this live room."""
+        room_id = self.get_query_argument("roomId")
+        state = self._service.store.states.get(room_id)
+        saved = None
+        if state and self._service.require_path(room_id) == notebook_path(path) == state.path:
+            saved = state.saved_at
+        self.set_header("Cache-Control", "no-store")
+        self.finish({"saved": saved})
+
+    @tornado.web.authenticated
+    @authorized(action="write")
+    @answers_queue_errors
+    async def post(self, path: str) -> None:
+        """Save the synchronized notebook without accepting a client snapshot."""
+        body = self.get_json_body()
+        try:
+            room_id = body["roomId"]
+            edits = body["frontiers"]
+            if not isinstance(room_id, str) or not isinstance(edits, list) or not edits:
+                raise ValueError
+            frontiers = [ID(int(item["peer"]), item["counter"]) for item in edits]
+        except (TypeError, KeyError, ValueError, OverflowError) as error:
+            raise tornado.web.HTTPError(400, reason="Invalid room or version.") from error
+        try:
+            await self._service.save_room(path, room_id, frontiers)
+        except IndexUnavailableError:
+            raise
+        except Exception as error:
+            get_logger().warning("Notebook save not confirmed (%s).", type(error).__name__)
+            raise tornado.web.HTTPError(409, reason="Notebook save not confirmed.") from error
+        self.set_status(204)
+        self.finish()
+
     # A PUT that writes nothing: who may only read the notebook views its room.
     @tornado.web.authenticated
     @authorized(action="read")
+    @answers_queue_errors
     async def put(self, path: str) -> None:
         """Answer ``{"roomId", "fileId"?, "format", "type"}`` for the notebook
         at `path`.

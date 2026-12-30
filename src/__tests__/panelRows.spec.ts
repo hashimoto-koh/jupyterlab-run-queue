@@ -33,6 +33,7 @@ const queueWith = (requests: object[], more: object = {}, queue: object = {}) =>
     sending: [],
     lastRuns: [],
     expired: [],
+    isMissed: () => false,
     queue: { other_execution_active: false, requests, ...queue },
     ...more
   }) as unknown as NotebookQueue;
@@ -164,6 +165,8 @@ describe('the results', () => {
         run('A', {}),
         run('B', { document_updated: false }),
         run('C', { document_updated: false }),
+        // The number of that one is the same, and its outputs are not there.
+        run('F', { document_updated: false }),
         run('gone', { document_updated: false }),
         run('D', { save_problem: 'low_space' }),
         run('E', { save_problem: 'write_failed' })
@@ -177,18 +180,21 @@ describe('the results', () => {
         },
         { reason: 'too_old', document_updated: true },
         { reason: 'too_old', document_updated: null }
-      ]
+      ],
+      isMissed: ({ cell_id }: any) => cell_id === 'F'
     });
-    const cells = cellsWith(['A', 'B', 'C', 'D', 'E'], {}, { C: 5 });
+    const cells = cellsWith(['A', 'B', 'C', 'D', 'E', 'F'], {}, { C: 5, F: 5 });
     const kept = keptOf(queue, cells);
     expect(kept.map(({ text }) => text)).toEqual([
       'Cell 2 has outputs that are not in the notebook.',
+      'Cell 6 has outputs that are not in the notebook.',
       'A cell that was deleted has outputs that are not in the notebook.',
       'Cell 4 has a result that is lost when the server stops: the disk of the server is almost full.',
       'Cell 5 has a result that is lost when the server stops: it could not be written.',
       'Cell 1 had outputs that are gone: they were not in the notebook, and too old.'
     ]);
     expect(kept.map(({ result }) => result !== null)).toEqual([
+      true,
       true,
       true,
       true,

@@ -39,6 +39,22 @@ export function fakePanel(model: any, widgets: CodeCell[]): any {
   return panel;
 }
 
+/** The model of a notebook: its id, and what else is in its state. */
+export function fakeModel(collaborative: boolean, documentId = 'doc-1'): any {
+  const state = new Map<string, any>([['document_id', documentId]]);
+  const sharedModel: any = {
+    transact: (change: () => void) => change(),
+    getState: (key: string) => state.get(key),
+    setState: (name: string, newValue: any) => {
+      const oldValue = state.get(name);
+      state.set(name, newValue);
+      sharedModel.changed.emit({ stateChange: [{ name, oldValue, newValue }] });
+    }
+  };
+  sharedModel.changed = new Signal<any, any>(sharedModel);
+  return { collaborative, sharedModel };
+}
+
 /** The user clears the outputs, as the command of JupyterLab does. */
 export function clearOutputs(panel: any, cell: CodeCell): void {
   cell.model.clearExecution();

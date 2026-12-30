@@ -160,7 +160,9 @@ export function keptOf(queue: NotebookQueue, cells: ICells): IKept[] {
     const shown =
       index >= 0 &&
       execution_count !== null &&
-      cells.executionCount(cell_id) === execution_count;
+      cells.executionCount(cell_id) === execution_count &&
+      // That may be the number of an execution before the kernel was restarted.
+      !queue.isMissed(result);
     const texts: string[] = [];
     if (!shown && result.document_updated === false) {
       texts.push('has outputs that are not in the notebook');

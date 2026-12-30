@@ -168,7 +168,9 @@ def scenario_leave(s):
     first = [nb.result(r) for r in (a, b, c)]
     assert all([nb.result(r) for r in (a, b, c)] == first for _ in range(3))
     by_document = f"{V1}documents/{nb.document_id.removeprefix('json:notebook:')}/results"
-    assert [s.call("GET", f"{by_document}/{r}").json() for r in (a, b, c)] == first
+    assert [s.call("GET", f"{by_document}/{r}").json() for r in (a, b, c)] == [
+        {**r, "superseded": r["request_id"] == b} for r in first
+    ]
     assert [r["state"] for r in first] == ["succeeded", "cancelled", "succeeded"]
     assert s.order() == "AC"
     assert set(on_disk.values()) == {in_document}, on_disk
@@ -303,12 +305,24 @@ def scenario_batch(s, count=500):
         * 2
     )
     accept, listing, size = [], [], 0
-    for _ in range(9):
+    for turn in range(9):
         items = [{"cell_id": i, "code": line} for i in ids]
         body = nb.body("batch_id", cells=items)
         t = time.perf_counter()
         nb.call("POST", "batches", body)
         accept.append((time.perf_counter() - t) * 1e3)
+        if turn % 3 == 1:
+            # All of them were edited since.
+            waiting = {r["cell_id"]: r for r in nb.call("GET", "queue").json()["requests"][1:]}
+            cells = [
+                {
+                    "cell_id": i,
+                    "code": line + " ",
+                    "requests": [{k: waiting[i][k] for k in ("request_id", "version")}],
+                }
+                for i in ids
+            ]
+            nb.call("PATCH", "queued", nb.body("operation_id", cells=cells))
         t = time.perf_counter()
         r = nb.call("GET", "queue")
         listing.append((time.perf_counter() - t) * 1e3)

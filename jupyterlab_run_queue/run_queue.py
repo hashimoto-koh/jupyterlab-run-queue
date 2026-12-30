@@ -21,7 +21,7 @@ import json
 import time
 import typing as t
 import uuid
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 
 from jupyterlab_run_queue.models import PendingInput
@@ -48,6 +48,25 @@ SHORT_DIGEST = 16
 
 #: Tag of a cell whose exception does not stop the ones after it.
 RAISES_EXCEPTION = "raises-exception"
+
+
+_last_time = 0.0
+
+
+def wall_time() -> float:
+    """The time of day, but never earlier than it was: the clock may be set back.
+
+    Which of two requests started last is told by it.
+    """
+    global _last_time
+    _last_time = max(_last_time + 1e-6, time.time())
+    return _last_time
+
+
+def later_than(moment: float) -> None:
+    """From now on `wall_time` is later than that, which an earlier server told."""
+    global _last_time
+    _last_time = max(_last_time, moment)
 
 
 class QueueError(Exception):
@@ -149,9 +168,6 @@ class Request:
     execution_count: int | None = None
     #: How often its code cleared its outputs.
     clears: int = 0
-    #: How often that took outputs out of the notebook: a page that saw them go
-    #: more often knows that a user cleared them.
-    emptied: int = 0
     #: Whether the kernel may have received it.
     sent: bool = False
     #: Whether it was given to the kernel. What its cell showed is gone then, not before.
@@ -180,8 +196,6 @@ class Request:
             "cell_id": self.cell.cell_id,
             "seq": self.seq,
             "version": self.version,
-            # A queue may be long, and few of it are changed.
-            **({"changed_by": self.changed_by} if self.changed_by else {}),
             "state": self.state,
             "delivered": self.delivered,
             "input_id": self.input_id,
@@ -193,13 +207,13 @@ class Request:
         """Everything but the code and the outputs."""
         return {
             **self.summary(),
+            "changed_by": self.changed_by,
             "kernel_id": self.kernel_id,
             "generation": self.generation,
             "document_id": self.document_id,
             "detail": self.detail,
             "execution_count": self.execution_count,
             "clears": self.clears,
-            "emptied": self.emptied,
             "document_updated": self.document_updated,
             "outputs_incomplete": self.outputs_incomplete,
             "code_digest": self.cell.digest,
@@ -253,6 +267,8 @@ class KernelQueue:
         self.revision = 0
         self._queued: deque[Request] = deque()
         self._seq = 0
+        # Document -> how many of its requests were ever queued.
+        self._accepted: Counter[str | None] = Counter()
         self._on_end = on_end
         self._clock = clock
         self._epoch_lifetime = epoch_lifetime
@@ -275,8 +291,12 @@ class KernelQueue:
         """The running request, then the queued ones in order."""
         return [*([self.running] if self.running else []), *self._queued]
 
-    def view(self, document_id: str) -> dict[str, t.Any]:
-        """What a client of `document_id` may know of the queue."""
+    def view(self, document_id: str, changes: bool = False) -> dict[str, t.Any]:
+        """What a client of `document_id` may know of the queue.
+
+        `changes` adds what changed each request last: a queue may be long, and
+        only who lost an answer needs it.
+        """
         epoch, remaining = self._current_epoch()
         return {
             "kernel_id": self.kernel_id,
@@ -285,12 +305,17 @@ class KernelQueue:
             "epoch": epoch,
             "epoch_expires_in": remaining,
             "revision": self.revision,
-            # Compared with when a request started.
-            "time": time.time(),
+            # A request may come and go between two looks: these tell of it.
+            "last_seq": self._seq,
+            "accepted": self._accepted[document_id],
             "other_execution_active": (
                 self.running is not None and self.running.document_id != document_id
             ),
-            "requests": [r.summary() for r in self.requests() if r.document_id == document_id],
+            "requests": [
+                {**r.summary(), "changed_by": r.changed_by} if changes else r.summary()
+                for r in self.requests()
+                if r.document_id == document_id
+            ],
         }
 
     # -- operations, answered once
@@ -459,6 +484,7 @@ class KernelQueue:
         self._queued.extend(requests)
         self._code_bytes += sum(request.cell.size for request in requests)
         self._seq += len(requests)
+        self._accepted.update(request.document_id for request in requests)
         self.revision += 1
 
     def claim(self) -> Request | None:
@@ -470,7 +496,7 @@ class KernelQueue:
             return None
         self.running = request = self._queued.popleft()
         request.state = RUNNING
-        request.started = time.time()
+        request.started = wall_time()
         self.revision += 1
         return request
 
@@ -697,6 +723,6 @@ class KernelQueue:
         request.state = state
         request.input_id = None
         request.detail = detail
-        request.ended = time.time()
+        request.ended = wall_time()
         self.revision += 1
         self._on_end(request)

@@ -184,9 +184,10 @@ export function describeRefusal(
     case 'behind':
       return `${were} not queued either, being asked for after it.`;
     case 'unconfirmed':
-      return `It is not known whether ${
-        length === 1 ? '1 cell was' : `${length} cells were`
-      } queued. Look at the outputs before running again.`;
+      return (
+        `It is not known whether ${were} queued. Check outputs before rerunning. ` +
+        'Requests can arrive after Stop After Current Cell.'
+      );
     default:
       return '';
   }
@@ -216,8 +217,26 @@ export function describeChange(
     if (change === 'edit' || (change === 'delete' && length === 0)) {
       return { text: '', done: true };
     }
-    if (length === 0) {
+    if (length === 0 && !outcome.isPartial) {
       return { text: 'No cell was waiting.', done: true };
+    }
+    if (outcome.isPartial && length === 0) {
+      return {
+        text: 'It is not known whether this took any cell out of the queue.',
+        done: true
+      };
+    }
+    if (outcome.isPartial) {
+      // Those are the ones the server still tells of.
+      return {
+        text: {
+          stop: 'The waiting cells were taken out of the queue. A cell that runs goes on.',
+          remove: 'The cells were taken out of the queue.',
+          delete:
+            'The cells were taken out of the queue: they were deleted, split, merged or converted.'
+        }[change],
+        done: true
+      };
     }
     const text = {
       stop: `${waiting} taken out of the queue. A cell that runs goes on.`,

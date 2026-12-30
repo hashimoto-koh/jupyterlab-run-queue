@@ -82,6 +82,18 @@ afterEach(() => {
 });
 
 describe('sending', () => {
+  it('retries after a busy notebook index and submits once', async () => {
+    let busy = true;
+    server.intercept = () => (busy ? { status: 503 } : undefined);
+    run('A');
+    await settle(300);
+    expect(server.submitted()).toEqual([]);
+    busy = false;
+    await settle(5000);
+    expect(server.submitted()).toEqual([['code A']]);
+    expect(refused).toEqual([]);
+  });
+
   it('queues the cells of a gesture together and tells how each ended', async () => {
     const ended = run('A', 'B', 'C');
     expect(queue.unsent).toBe(3);
@@ -101,6 +113,35 @@ describe('sending', () => {
     await settle(1000);
     expect(ended).toEqual(['failed', 'skipped', 'skipped']);
     expect(queue.cells().size).toBe(0);
+  });
+
+  it('tells once that a cell ended whose batch is answered after that', async () => {
+    let answer = (): void => undefined;
+    const held = new Promise<void>(resolve => (answer = resolve));
+    server.intercept = async ({ method }, next) => {
+      const reply = next();
+      if (method === 'POST') {
+        await held;
+      }
+      return reply;
+    };
+    const told: string[] = [];
+    queue.ended.connect((_, { request_id }) => told.push(request_id));
+    const ended = run('A');
+    await settle(300);
+    queue.refresh();
+    await settle(300);
+    expect(queue.cells().get('A')!.active!.state).toBe('running');
+    server.end('succeeded');
+    queue.refresh();
+    await settle(2000);
+    expect(told).toEqual(['r1']);
+    expect(ended).toEqual([undefined]);
+
+    answer();
+    await settle(2000);
+    expect(ended).toEqual(['succeeded']);
+    expect(told).toEqual(['r1']);
   });
 
   it('sends the next gesture once the one before is accepted', async () => {
@@ -182,6 +223,29 @@ describe('sending', () => {
     expect(ended).toEqual(['succeeded']);
     expect(server.queued()).toEqual(['A']);
   });
+
+  it.each([
+    [false, 'error'],
+    [true, 'unconfirmed']
+  ])(
+    'tells how a stop that failed ended (kernel restarted since: %s)',
+    async (restarted, reason) => {
+      server.intercept = ({ method, path }, next) => {
+        if (method !== 'POST' || !path.endsWith('/stop-after-current')) {
+          return undefined;
+        }
+        if (restarted) {
+          // It is done, and the server fails to say so. Then it forgets it.
+          next();
+          server.restart();
+        }
+        return { status: 500 };
+      };
+      const outcome = queue.stopAfterCurrent();
+      await settle(2000);
+      expect(await outcome).toMatchObject({ reason });
+    }
+  );
 
   it.each([1, 2])(
     'does not refuse a batch of which %s ended while it was looked for',
@@ -779,6 +843,145 @@ describe('restarts', () => {
     server.intercept = null;
     await settle(5000);
     expect(ended).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes the newer of two answers, whichever was asked for first', async () => {
+    run('A');
+    await settle(500);
+    const held: (() => void)[] = [];
+    server.intercept = async ({ path }, next) => {
+      if (!path.endsWith('/queue')) {
+        return next();
+      }
+      // The server gets the first one last, and both answers come in time.
+      const reply = held.length === 0 ? null : next();
+      await new Promise<void>(resolve => held.push(resolve));
+      return reply ?? next();
+    };
+    const first = queue['_read']();
+    const second = queue['_read']();
+    await settle(0);
+    server.end('succeeded');
+    held[1]();
+    await second;
+    expect(queue.queue!.requests).toHaveLength(1);
+    held[0]();
+    expect((await first).requests).toEqual([]);
+    expect(queue.queue!.requests).toEqual([]);
+  });
+
+  describe('a run that began and ended between two looks at the queue', () => {
+    /** Another page asks for these. */
+    const others = (...cells: string[]): any[] =>
+      server.add(cells.map(cell_id => ({ cell_id, code: '' })));
+    const reviews = (): number =>
+      server.calls.filter(
+        ({ path, query }: any) =>
+          path.endsWith('/results') && query.length === 0
+      ).length;
+
+    it('is found although the next one takes long', async () => {
+      run('Z');
+      await settle(500);
+      server.end('succeeded', { outputs: [] });
+      await settle(10_000);
+      const [{ request_id }] = others('A', 'B');
+      server.end('succeeded');
+      const before = reviews();
+      await settle(20_000);
+      expect(queue.queue!.requests.map(r => r.cell_id)).toEqual(['B']);
+      expect(queue.lastDelivered('A')?.request_id).toBe(request_id);
+      expect(reviews() - before).toBeLessThan(4);
+    });
+
+    it('is not looked for when there is none', async () => {
+      for (let i = 0; i < 3; i++) {
+        run('Z');
+        await settle(500);
+        const before = reviews();
+        await settle(20_000);
+        expect(reviews()).toBe(before);
+        server.end('succeeded', { execution_count: i + 1 });
+        await settle(20_000);
+        expect(reviews()).toBe(before + 1);
+      }
+    });
+
+    it('is found although the server fails once', async () => {
+      await settle(10_000);
+      const [{ request_id }] = others('A');
+      server.end('succeeded');
+      let failures = 0;
+      server.intercept = ({ path }) =>
+        path.endsWith('/results') && failures++ === 0 ? 'lost' : undefined;
+      const before = reviews();
+      await settle(30_000);
+      expect(failures).toBeGreaterThan(0);
+      expect(queue.lastDelivered('A')?.request_id).toBe(request_id);
+      expect(reviews() - before).toBeLessThan(4);
+    });
+
+    it('is found although the first look at the queue fails', async () => {
+      queue.dispose();
+      server = new FakeServer();
+      let failures = 0;
+      server.intercept = ({ path }) =>
+        path.endsWith('/queue') && failures++ === 0 ? 'lost' : undefined;
+      queue = open();
+      await settle(500);
+      expect(queue.loaded).toBe(true);
+      const [{ request_id }] = server.add([{ cell_id: 'A', code: '' }]);
+      server.end('succeeded', { document_updated: false });
+      await settle(20_000);
+      expect(failures).toBeGreaterThan(1);
+      expect(queue.lastDelivered('A')?.request_id).toBe(request_id);
+      expect(queue.isNew(queue.lastDelivered('A')!)).toBe(true);
+    });
+
+    it('is found although the kernel was restarted since', async () => {
+      await settle(10_000);
+      const [{ request_id }] = others('A');
+      server.end('succeeded');
+      server.restart();
+      await settle(20_000);
+      expect(queue.queue!.generation).toBe('g2');
+      expect(queue.lastDelivered('A')?.request_id).toBe(request_id);
+    });
+
+    it('is not looked for when another notebook uses the kernel', async () => {
+      await settle(10_000);
+      const before = reviews();
+      const { intercept } = server;
+      let seq = 100;
+      server.intercept = ({ path }, next) => {
+        const reply = next();
+        if (path.endsWith('/queue')) {
+          reply.body.last_seq = seq += 1;
+          reply.body.revision = seq;
+          reply.body.other_execution_active = true;
+        }
+        return reply;
+      };
+      await settle(60_000);
+      expect(reviews()).toBe(before);
+      server.intercept = intercept;
+    });
+
+    it('is found while others come and go all the time', async () => {
+      await settle(10_000);
+      others('A');
+      server.end('succeeded');
+      let found = 0;
+      for (let i = 0; i < 60 && !found; i++) {
+        run('Z');
+        await settle(700);
+        server.end('succeeded', { execution_count: i + 2 });
+        await settle(300);
+        found = queue.lastDelivered('A') ? i : 0;
+      }
+      expect(found).toBeGreaterThan(0);
+      expect(found).toBeLessThan(20);
+    });
   });
 
   it('drops an answer that is older than the restart', async () => {

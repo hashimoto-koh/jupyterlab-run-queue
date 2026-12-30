@@ -38,7 +38,8 @@ class _YjsCell:
         self.ycell["outputs"] = Array()
         self.ycell["metadata"] = Map()
         self.ycell["execution_count"] = None
-        self.handle = YCellHandle(self.ycell, "cell-1", "doc-1")
+        self.state = self.doc.get("state", type=Map)
+        self.handle = YCellHandle(self.ycell, "cell-1", "doc-1", self.state)
         self.updates = 0
         self.doc.observe(self._count)
 
@@ -59,6 +60,9 @@ class _YjsCell:
     def cell(self) -> dict:
         return self.ycell.to_py()
 
+    def last_run(self) -> str | None:
+        return self.state.get("jupyterlab_run_queue:cell-1")
+
     def browser_append(self, text: str) -> None:
         shared_text = self.ycell["outputs"][0]["text"]
         shared_text += text
@@ -75,7 +79,8 @@ class _YjsCell:
         other.doc = Doc()
         other.doc.apply_update(self.doc.get_update())
         other.ycell = other.doc.get("cell", type=Map)
-        other.handle = YCellHandle(other.ycell, "cell-1", "doc-1")
+        other.state = other.doc.get("state", type=Map)
+        other.handle = YCellHandle(other.ycell, "cell-1", "doc-1", other.state)
         other.updates = 0
         return other
 
@@ -125,6 +130,9 @@ class _LoroCell:
         cell = self.browser.get_cell("cell-1")
         cell["execution_state"] = self.browser.get_execution_state("cell-1")
         return cell
+
+    def last_run(self) -> str | None:
+        return self.browser.get_state("jupyterlab_run_queue:cell-1")
 
     def browser_append(self, text: str) -> None:
         self.browser.append_stream_text("cell-1", 0, text)
@@ -372,7 +380,7 @@ async def test_output_hook_writes_every_kind_of_output(make_shared_cell) -> None
     _output_hook(emitted, shared_cell.handle, state, _stream_message("err\n", "stderr"))
     _output_hook(emitted, shared_cell.handle, state, _stream_message("out again\n"))
     _output_hook(emitted, shared_cell.handle, state, result)
-    # The same result again, as the browser's reconciliation may have written it.
+    # The same again is another output, as JupyterLab shows it.
     _output_hook(emitted, shared_cell.handle, state, result)
     _output_hook(emitted, shared_cell.handle, state, error)
 
@@ -380,6 +388,12 @@ async def test_output_hook_writes_every_kind_of_output(make_shared_cell) -> None
         {"output_type": "stream", "name": "stdout", "text": "out\n"},
         {"output_type": "stream", "name": "stderr", "text": "err\n"},
         {"output_type": "stream", "name": "stdout", "text": "out again\n"},
+        {
+            "output_type": "execute_result",
+            "data": {"text/plain": "2"},
+            "metadata": {},
+            "execution_count": 3,
+        },
         {
             "output_type": "execute_result",
             "data": {"text/plain": "2"},
@@ -485,6 +499,83 @@ async def test_execute_snippet_writes_the_cell_through_its_handle(make_shared_ce
         "iopub.execute_input",
         "shell.execute_reply",
     }
+    assert shared_cell.last_run() == "request-1"
+
+
+async def _run_as(shared_cell, request_id, client=None, record_timing=False, **options):
+    metadata = {
+        "cell_id": "cell-1",
+        "document_id": "doc-1",
+        "request_id": request_id,
+        "record_timing": record_timing,
+    }
+    client = client or _PrintingClient([request_id])
+    resolver = _OneCellResolver(shared_cell.handle)
+    return await _execute_snippet(client, resolver, "code", metadata, None, **options)
+
+
+async def test_the_end_of_a_run_names_it_in_the_state_of_the_document(make_shared_cell) -> None:
+    """Who sees the name has all that was written before."""
+    shared_cell = make_shared_cell()
+    named = []
+
+    class _Client(_PrintingClient):
+        async def get_iopub_msg(self):
+            named.append(shared_cell.last_run())
+            return await super().get_iopub_msg()
+
+    for request_id, before in (("r1", None), ("r2", "r1")):
+        named.clear()
+        await _run_as(shared_cell, request_id, _Client(["1", "2"]))
+        # Not while it runs.
+        assert set(named) == {before}
+        assert shared_cell.last_run() == request_id
+        # The cell is what the file has.
+        assert "jupyterlab_run_queue" not in str(shared_cell.cell())
+        assert request_id not in str(shared_cell.cell())
+    assert shared_cell.reloaded().last_run() == "r2"
+
+
+async def test_a_run_that_breaks_is_named_too(make_shared_cell) -> None:
+    class _Broken(_PrintingClient):
+        async def get_shell_msg(self):
+            raise RuntimeError
+
+    shared_cell = make_shared_cell()
+    with pytest.raises(RuntimeError):
+        await _run_as(shared_cell, "r1", _Broken(["1"]))
+    assert shared_cell.last_run() == "r1"
+    assert shared_cell.cell()["execution_state"] == "idle"
+
+
+async def test_a_run_that_did_not_write_all_is_not_named(make_shared_cell) -> None:
+    """Whether a newer one has the cell, or writing failed."""
+    shared_cell = make_shared_cell()
+    answers = [True] * 4
+    await _run_as(shared_cell, "r1", is_latest=lambda: bool(answers and answers.pop()))
+    assert shared_cell.last_run() is None
+
+    def fails(*_):
+        raise RuntimeError
+
+    append_output, shared_cell.handle.append_output = shared_cell.handle.append_output, fails
+    await _run_as(shared_cell, "r2")
+    assert shared_cell.last_run() is None
+
+    # What is told of the run agrees with it, whatever could not be written.
+    shared_cell.handle.append_output = append_output
+    set_metadata = shared_cell.handle.set_metadata
+
+    def set_other_metadata(key, value):
+        if key == "execution" and "shell.execute_reply" in value:
+            raise RuntimeError
+        set_metadata(key, value)
+
+    shared_cell.handle.set_metadata = set_other_metadata
+    progress = {}
+    await _run_as(shared_cell, "r3", record_timing=True, progress=progress)
+    assert progress["document_updated"] is False
+    assert shared_cell.last_run() is None
 
 
 async def test_loro_stream_chunks_travel_as_few_updates() -> None:

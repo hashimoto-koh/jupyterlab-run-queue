@@ -8,6 +8,7 @@ import { LoroNotebook } from '@datalayer/nbmodel/jupyter';
 import { LocalEdits } from '../localEdits';
 import { ChangeOutcome, NotebookQueue, seenCell } from '../notebookQueue';
 import { IChangeTold, QueueEdits } from '../queueEdits';
+import { describeChange } from '../queueStatus';
 import { KernelSubmissionQueue } from '../submissionQueue';
 import { FakeServer, fakeSession, settle } from './fakeServer';
 
@@ -401,7 +402,9 @@ describe('a change the user asks for', () => {
       back();
       await settle(35_000);
       expect(outcome).toEqual(
-        received ? { requests: ['r2', 'r3'] } : { reason: 'late' }
+        received
+          ? { requests: ['r2', 'r3'], isPartial: true }
+          : { reason: 'late' }
       );
       expect(ran()).toEqual(['code B']);
       // The stop is not made anew: it would take out what came since.
@@ -412,7 +415,8 @@ describe('a change the user asks for', () => {
   );
 
   it.each<[string, boolean, object]>([
-    ['stop', true, { requests: ['r2', 'r3'] }],
+    // Others may have waited that nobody knew here.
+    ['stop', true, { requests: ['r2', 'r3'], isPartial: true }],
     ['stop', false, { reason: 'late' }],
     ['remove', true, { requests: ['r2'] }],
     ['remove', false, { reason: 'late' }],
@@ -446,6 +450,41 @@ describe('a change the user asks for', () => {
       );
     }
   );
+
+  it('a stop of which little is known does not tell how many it took out', async () => {
+    const back = outlive(/current$/, true);
+    const change = queue.stopAfterCurrent();
+    await settle(300);
+    // The result of C is gone, and so is all that tells of it.
+    server.ended.pop();
+    back();
+    const outcome = (await outcomeOf(change))!;
+    expect(outcome).toEqual({ requests: ['r2'], isPartial: true });
+    expect(describeChange('stop', outcome).text).toBe(
+      'The waiting cells were taken out of the queue. A cell that runs goes on.'
+    );
+  });
+
+  it('a stop that nothing tells of does not say that it was made', async () => {
+    const back = outlive(/current$/, false);
+    const change = queue.stopAfterCurrent();
+    await settle(300);
+    // All of them ran before it came, and another page queued one since.
+    while (server.active.length > 0) {
+      server.end('succeeded');
+    }
+    server.add([
+      { cell_id: 'C', code: 'runs' },
+      { cell_id: 'D', code: 'waits' }
+    ]);
+    back();
+    const outcome = (await outcomeOf(change))!;
+    expect(outcome).toEqual({ requests: [], isPartial: true });
+    expect(describeChange('stop', outcome).text).toBe(
+      'It is not known whether this took any cell out of the queue.'
+    );
+    expect(server.waiting()).toEqual(['D: waits']);
+  });
 
   /** Edit B and C, and hear of it only once the id is too old. */
   const editBoth = async (

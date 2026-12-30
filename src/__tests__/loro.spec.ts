@@ -10,6 +10,7 @@ import { addUndoEvents } from '../loro/undoEvents';
 import { LoroNotebookProvider } from '@datalayer/loro-sync/jupyter';
 import { isLoroCell, LoroNotebook } from '@datalayer/nbmodel/jupyter';
 import { NotebookModel as LoroModel } from '@datalayer/nbmodel';
+import { Notification } from '@jupyterlab/apputils';
 import { PageConfig } from '@jupyterlab/coreutils';
 import { Signal } from '@lumino/signaling';
 import { LoroDoc } from 'loro-crdt';
@@ -22,6 +23,8 @@ import {
   followAccess,
   LORO_REMOTE_CURSORS,
   loroNotebook,
+  notifyClosed,
+  notifySaveFailed,
   registerLoroCursors,
   registerSharedModelBinding,
   removeYjsNotebookPlugins,
@@ -286,14 +289,66 @@ describe('the editor extensions', () => {
   });
 });
 
+describe('notebook recovery notifications', () => {
+  const advice = 'Copy any unsaved edits before reloading this page.';
+
+  const longName = '実験🧪'.repeat(60) + '.ipynb';
+  const longPath = 'folder/'.repeat(20);
+
+  it.each([
+    'invalid room',
+    `The room was rebuilt from disk. ${advice}`,
+    `${advice} The page was offline too long to sync.`
+  ])('keeps the reason and one copy reminder visible for %s', reason => {
+    for (const name of ['work.ipynb', longName]) {
+      notifyClosed(longPath + name, reason);
+      const [message, options] = jest.mocked(Notification.error).mock.lastCall!;
+      expect(message.length).toBeLessThanOrEqual(140);
+      expect(message).toContain(reason);
+      expect(message.split(advice)).toHaveLength(2);
+      expect(message).not.toContain('folder/');
+      expect(message).toContain(name === longName ? '実験🧪' : name);
+      expect(options?.autoClose).toBe(false);
+      expect(options?.actions?.[0].label).toBe('Reload the page');
+    }
+  });
+
+  it('asks only for a reload when the server already merged the edits', () => {
+    const reason =
+      'Your offline edits are in the notebook. Please reload the page.';
+    notifyClosed(longPath + longName, reason);
+    const [message, options] = jest.mocked(Notification.error).mock.lastCall!;
+    expect(message.length).toBeLessThanOrEqual(140);
+    expect(message).toContain(reason);
+    expect(message).not.toMatch(/copy/i);
+    expect(options?.actions?.[0].label).toBe('Reload the page');
+  });
+
+  it.each(['work.ipynb', longName])(
+    'shows every save check for file %s',
+    name => {
+      notifySaveFailed(longPath + name);
+      const [message, options] = jest.mocked(Notification.error).mock.lastCall!;
+      expect(message.length).toBeLessThanOrEqual(140);
+      expect(message).toContain(name === longName ? '実験🧪' : name);
+      expect(message).toContain('Keep this page open and copy unsaved edits');
+      expect(message).toContain('deletion, disk space and write permissions');
+      expect(options?.autoClose).toBe(false);
+    }
+  );
+});
+
 describe('the Loro content provider', () => {
   let sessions: Array<{ url: string; method: string }>;
   let providers: LoroContentProvider[];
+  let saveStatus: number;
+  let savedAt: string | null;
 
   const contentProvider = (
     drive = fakeDrive(),
     token = '',
-    onClosed?: (path: string, reason: string) => void
+    onClosed?: (path: string, reason: string) => void,
+    onSaveFailed?: (path: string) => void
   ) => {
     const provider = new LoroContentProvider({
       drive: drive as any,
@@ -304,9 +359,23 @@ describe('the Loro content provider', () => {
       } as any,
       identity: async () => identity,
       onClosed,
+      onSaveFailed,
       join: { WebSocket: RoomSocket as any },
       makeRequest: async (url, init) => {
         sessions.push({ url, method: String(init.method) });
+        if (init.method === 'POST') {
+          const body = JSON.parse(String(init.body));
+          expect(body.roomId).toBe('file-1');
+          expect(body.frontiers.length).toBeGreaterThan(0);
+          expect(body.content).toBeUndefined();
+          return new Response(null, { status: saveStatus });
+        }
+        if (init.method === 'GET') {
+          return new Response(JSON.stringify({ saved: savedAt }));
+        }
+        if (url.endsWith('/busy.ipynb') && sessions.length === 1) {
+          return new Response('', { status: 503 });
+        }
         if (url.endsWith('/missing.ipynb')) {
           return new Response('', { status: 404 });
         }
@@ -331,12 +400,39 @@ describe('the Loro content provider', () => {
 
   beforeEach(() => {
     sessions = [];
+    saveStatus = 204;
+    savedAt = null;
     providers = [];
     opened.length = 0;
   });
 
   afterEach(() => {
     providers.forEach(provider => provider.dispose());
+  });
+
+  it('reports a failed autosave without disconnecting the page', async () => {
+    const onClosed = jest.fn();
+    const onSaveFailed = jest.fn();
+    const { provider } = contentProvider(
+      undefined,
+      undefined,
+      onClosed,
+      onSaveFailed
+    );
+    const path = 'analysis.ipynb';
+    const shared = provider.sharedModelFactory.createNew({
+      path,
+      format: 'json',
+      contentType: 'notebook'
+    });
+    await provider.get(path);
+    const error = JSON.stringify({ code: 'notebook_save_failed', message: '' });
+    sockets[sockets.length - 1].onmessage?.({
+      data: frame(0x09, new TextEncoder().encode(error))
+    });
+    expect(onSaveFailed).toHaveBeenCalledWith(path);
+    expect(onClosed).not.toHaveBeenCalled();
+    expect((await provider.providerOf(shared))!.synced).toBe(true);
   });
 
   it('says so when the room of an open notebook is closed for good', async () => {
@@ -413,7 +509,7 @@ describe('the Loro content provider', () => {
       color: '#d1242f'
     });
 
-    // Saving sends nothing: the server saves the room.
+    // The server saves its live room, without a client notebook snapshot.
     const saved = await provider.save('work/analysis.ipynb', {
       type: 'notebook',
       format: 'json',
@@ -421,11 +517,59 @@ describe('the Loro content provider', () => {
     });
     expect(saved).toMatchObject({ path: 'work/analysis.ipynb', content: null });
     expect(drive.save).not.toHaveBeenCalled();
+    expect(sessions[1]).toEqual({ ...sessions[0], method: 'POST' });
+    saveStatus = 409;
+    await expect(provider.save('work/analysis.ipynb')).rejects.toThrow(
+      /confirm the notebook save/
+    );
 
     // Closing the notebook leaves the room.
     shared.dispose();
     await until(() => room.isDisposed);
     expect(provider.providerOf(shared)).toBeUndefined();
+  });
+
+  it('announces only metadata matching a save by this room', async () => {
+    const { provider, drive } = contentProvider();
+    provider.sharedModelFactory.createNew({
+      path: 'analysis.ipynb',
+      format: 'json',
+      contentType: 'notebook'
+    });
+    const onSave = jest.fn();
+    provider.fileChanged.connect(onSave);
+    const model = await drive.get('analysis.ipynb', { content: false });
+    savedAt = '2026-01-01T00:00:00Z';
+    drive.get.mockResolvedValue({
+      ...model,
+      last_modified: savedAt,
+      hash: 'room'
+    } as any);
+    const read = () =>
+      provider.get('analysis.ipynb', { content: false, hash: true });
+    await read();
+    expect(onSave).toHaveBeenCalledWith(
+      provider,
+      expect.objectContaining({
+        type: 'save',
+        newValue: expect.objectContaining({
+          hash: 'room',
+          last_modified: savedAt
+        })
+      })
+    );
+    drive.get.mockResolvedValueOnce({
+      ...model,
+      last_modified: '2025-12-31T23:59:00Z',
+      hash: 'before'
+    } as any);
+    expect((await read()).hash).toBe('room');
+    expect(onSave).toHaveBeenCalledTimes(2);
+    savedAt = '2025-12-31T23:59:00Z';
+    drive.get.mockClear();
+    await read();
+    expect(drive.get).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenCalledTimes(2);
   });
 
   it('a viewer gets a notebook that is not writable', async () => {
@@ -445,6 +589,20 @@ describe('the Loro content provider', () => {
     expect(opened).toEqual([
       'ws://localhost:8888/api/loro/ws/notebook/file-1?token=reader'
     ]);
+  });
+
+  it('retries a busy index before joining the room', async () => {
+    const { provider } = contentProvider();
+    const shared = provider.sharedModelFactory.createNew({
+      path: 'busy.ipynb',
+      format: 'json',
+      contentType: 'notebook'
+    });
+    await provider.get('busy.ipynb', { type: 'notebook', format: 'json' });
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]).toEqual(sessions[0]);
+    expect(opened).toHaveLength(1);
+    expect((await provider.providerOf(shared))!.synced).toBe(true);
   });
 
   it('a notebook the server has no room for fails to open', async () => {

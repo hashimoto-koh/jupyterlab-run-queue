@@ -33,7 +33,7 @@ function displayedText(text: string): string {
 }
 
 /** Parse server outputs and make one of the streams that follow each other. */
-function mergeStreams(outputs: string | unknown[]): any[] {
+export function mergeStreams(outputs: string | unknown[]): any[] {
   const rawOutputs = (
     typeof outputs === 'string' ? JSON.parse(outputs) : outputs
   ) as any[];
@@ -104,24 +104,12 @@ export function isOutputPrefix(prefix: any[], outputs: any[]): boolean {
   });
 }
 
-/**
- * Whether a cell shows all the outputs of a run, and others beside them: that
- * is what is left when several pages wrote in it, and it all comes together.
- */
-export function isMixed(shown: any[], outputs: any[]): boolean {
-  return (
-    !JSONExt.deepEqual(shown, outputs) &&
-    shown.length > 0 &&
-    outputs.every(output =>
-      shown.some(
-        other =>
-          JSONExt.deepEqual(other, output) ||
-          (other.output_type === 'stream' &&
-            output.output_type === 'stream' &&
-            other.name === output.name &&
-            streamText(other).includes(streamText(output)))
-      )
-    )
+/** How long the text of the streams is. */
+export function textLength(outputs: any[]): number {
+  return outputs.reduce(
+    (sum, output) =>
+      output.output_type === 'stream' ? sum + streamText(output).length : sum,
+    0
   );
 }
 
@@ -259,39 +247,6 @@ export function reconcileOutputSnapshot(
     // follows it as `tellRemovedFirst` tells it.
     sharedCodeCell.setOutputs(serverOutputs);
   }
-}
-
-/**
- * Tells when the shared document no longer brings the outputs to a cell.
- *
- * The server's answer is often a little ahead of the document. Written into
- * the cell then, the outputs would be there twice once the document has them.
- */
-export class StalledOutputs {
-  /** @param _patience Milliseconds without a change before it is stalled */
-  constructor(private readonly _patience: number) {}
-
-  /** Whether the cell lacks outputs of the server that nothing brings. */
-  check(current: any[], server: any[], now = Date.now()): boolean {
-    const there = server.length
-      ? isOutputPrefix(server, current)
-      : current.length === 0;
-    if (there || !JSONExt.deepEqual(current, this._outputs)) {
-      this.wrote(current, there ? null : now);
-      return false;
-    }
-    this._since ??= now;
-    return now - this._since >= this._patience;
-  }
-
-  /** The cell holds these outputs, which did not come from the document. */
-  wrote(outputs: any[], since = this._since): void {
-    this._outputs = JSONExt.deepCopy(outputs);
-    this._since = since;
-  }
-
-  private _outputs: any[] = [];
-  private _since: number | null = null;
 }
 
 /** Wait until the notebook shows an execution; it may never. */

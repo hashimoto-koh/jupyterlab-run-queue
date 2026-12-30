@@ -64,9 +64,12 @@ def jp_server_config(jp_server_config, use_file_ids):
     server["authorizer_class"] = _ContentsAuthorizer
     server["jpserver_extensions"] = {
         **server["jpserver_extensions"],
-        "jupyter_server_fileid": use_file_ids,
+        "jupyter_server_fileid": bool(use_file_ids),
     }
     config["ServerApp"] = server
+    if isinstance(use_file_ids, str):
+        manager = f"jupyter_server_fileid.manager.{use_file_ids}"
+        config["FileIdExtension"] = {"file_id_manager_class": manager}
     config["RunQueueApp"] = {
         **config["RunQueueApp"],
         "loro_save_delay": 0.2,
@@ -183,14 +186,18 @@ def test_backend_defaults_to_the_environment(monkeypatch):
 
 
 async def test_session_resolves_a_path_to_its_file_id(
-    jp_serverapp, write_notebook, open_session, service
+    write_notebook, open_session, service, jp_fetch
 ):
     write_notebook(_notebook())
 
     session = await open_session()
 
-    file_id = jp_serverapp.web_app.settings["file_id_manager"].get_id("test.ipynb")
+    file_id = service._file_id_manager().get_id("test.ipynb")
     assert session == {"roomId": file_id, "fileId": file_id, "format": "json", "type": "notebook"}
+    response = await jp_fetch(
+        "api", "run-queue", "v1", "documents", params={"path": "./test.ipynb"}
+    )
+    assert json.loads(response.body)["document_id"] == file_id
     # Stable: asked again, the same room.
     assert await open_session() == session
     assert service.path_of(file_id) == "test.ipynb"
@@ -628,3 +635,92 @@ async def test_two_clients_see_the_outputs_of_a_server_side_execution(
     response = await jp_fetch("api", "kernels", kernel["id"], method="DELETE")
     assert response.code == 204
     await asyncio.sleep(1)
+
+
+@pytest.mark.parametrize("failure", ["locked", "read only"])
+async def test_contents_rename_succeeds_while_room_ids_are_unwritable(
+    jp_fetch, service, jp_root_dir, write_notebook, failure
+):
+    import sqlite3
+
+    target = write_notebook(_notebook())
+    old = service.find_room_id("test.ipynb")
+    target.unlink()
+    write_notebook(_notebook(), "other.ipynb")
+    other = service.find_room_id("other.ipynb")
+    ids = service._file_id_manager()
+    lock = sqlite3.connect(ids._database)
+    try:
+        if failure == "locked":
+            lock.execute("BEGIN IMMEDIATE")
+        else:
+            ids._own.con.execute("PRAGMA query_only = ON")
+        response = await jp_fetch(
+            "api", "contents", "other.ipynb", method="PATCH", body=json.dumps({"path": target.name})
+        )
+        assert response.code == 200
+        assert target.exists()
+        assert service.path_of(old) is None
+    finally:
+        lock.close()
+        ids._own.con.execute("PRAGMA query_only = OFF")
+    assert service.find_room_id(target.name) == other
+    assert service.path_of(old) is None
+
+
+async def test_busy_file_index_returns_503_then_the_same_room(
+    write_notebook, jp_fetch, service, open_session
+):
+    import sqlite3
+
+    write_notebook(_notebook())
+    session = await open_session()
+    ids = service._file_id_manager()
+    lock = sqlite3.connect(ids._database)
+    try:
+        lock.execute("BEGIN EXCLUSIVE")
+        for response in (
+            await jp_fetch(
+                "api", "loro", "session", "test.ipynb", method="PUT", body="{}", raise_error=False
+            ),
+            await jp_fetch(
+                "api", "run-queue", "v1", "documents",
+                params={"path": "test.ipynb"}, raise_error=False
+            ),
+        ):
+            assert response.code == 503
+            assert json.loads(response.body)["reason"] == "index_unavailable"
+            assert response.headers["Retry-After"] == "1"
+    finally:
+        lock.close()
+    assert await open_session() == session
+
+
+async def test_save_requires_write_access_and_confirms_the_live_version(
+    write_notebook, open_session, service, allowed, jp_fetch
+):
+    target = write_notebook(_notebook())
+    key = (await open_session())["roomId"]
+    room = await service.server.open_room("notebook", key)
+    writer = service.server.writer(room)
+    with writer.transaction():
+        writer.model.set_cell_source("second", "save this version")
+    peer = room.doc.peer_id
+    body = json.dumps({
+        "roomId": key,
+        "frontiers": [{"peer": str(peer), "counter": room.doc.oplog_vv.get_last(peer)}],
+    })
+
+    async def save(path):
+        return await jp_fetch(
+            "api", "loro", "session", path, method="POST", body=body, raise_error=False
+        )
+
+    allowed(write=False)
+    assert (await save(target.name)).code == 403
+    allowed(write=True)
+    assert (await save("another.ipynb")).code == 409
+    assert (await save(target.name)).code == 204
+    assert nbformat.read(target, 4).cells[2].source == "save this version"
+    response = await jp_fetch("api", "loro", "session", target.name, params={"roomId": key})
+    assert json.loads(response.body)["saved"] == await service.store.last_modified(target.name)

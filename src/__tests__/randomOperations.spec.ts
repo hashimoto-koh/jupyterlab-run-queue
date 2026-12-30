@@ -12,6 +12,7 @@
  * SEEDS=2000 tries more of them, from FIRST=1 on; SEED=17 tries that one, and tells its story.
  */
 
+import { judgeChange } from './judgement';
 import {
   advance,
   FATES,
@@ -90,12 +91,22 @@ async function play(seed: number): Promise<string[]> {
     page.onOutcome = ({ kind, index, outcomes }) => {
       tell(`${page.name} #${index} ${kind} -> ${JSON.stringify(outcomes)}`);
       if (kind === 'stop' && outcomes[0].requests) {
-        // Nothing waits that this page had asked for before.
+        // Stop removes waiting requests at the server. A submission the
+        // page gave up retrying can first reach it after that instant.
+        const stopped = world.effects.findIndex(
+          e => e.asked === page.asked[index]
+        );
         const left = world.active.filter(
           r =>
             r.state === 'queued' &&
             r.asked.page === page.name &&
-            r.asked.index < index
+            r.asked.index < index &&
+            !(
+              stopped >= 0 &&
+              r.asked.abandoned &&
+              r.asked.outcomes.every((o: any) => o?.reason === 'unconfirmed') &&
+              world.effects.findIndex(e => e.asked === r.asked) > stopped
+            )
         );
         if (left.length > 0) {
           wrong.push(
@@ -126,7 +137,28 @@ async function play(seed: number): Promise<string[]> {
   // There is always something to run.
   const taste = random.taste(THINGS.length);
   taste[0] = Math.max(1, ...taste);
+  /** The ids of a stop become too old just as another page runs more. */
+  const stopLate = async (): Promise<void> => {
+    const [one, other] = random.chance(0.5) ? pages : [...pages].reverse();
+    const cells = (): [string, string][] => [
+      ['A', `c${++names}`],
+      ['B', `c${++names}`]
+    ];
+    one.submit(cells());
+    const left = world.epochEnd() - Date.now() - random.below(400);
+    await advance(Math.max(0, Math.min(left, 20_000)));
+    tell(`${one.name} #${one.asked.length} stop, late`);
+    one.stop();
+    await advance(random.below(400));
+    tell(`${other.name} #${other.asked.length} submit`);
+    other.submit(cells());
+    await advance(random.delay(1_500));
+  };
+  const late = random.below(50);
   for (let turn = 0; turn < 25; turn++) {
+    if (turn === late) {
+      await stopLate();
+    }
     const page = random.pick(pages);
     const waiting = page.queue.queue?.requests.filter(
       r => r.state === 'queued'
@@ -289,18 +321,19 @@ async function play(seed: number): Promise<string[]> {
       ) {
         wrong.push(`${which}: ${outcome.reason}, and was made`);
       } else if (outcome.requests) {
-        const said: string[] = outcome.requests;
-        const ids = made.get(asked);
-        const same =
-          ids?.length === said.length && said.every(id => ids.includes(id));
-        // Once its id is too old, all that is known of requests to be taken out
-        // is that they were, by it or by another page. One that ran was not.
-        const gone = said.every(
-          id => kind !== 'edit' && world.ended.get(id)?.state === 'cancelled'
-        );
-        const isSure = !!ids || (kind === 'stop' && !asked.expired);
-        if (!same && !(gone && (asked.expired || !isSure))) {
-          wrong.push(`${which}: made for ${ids}, and said for ${said}`);
+        const isCancelled = (id: string): boolean =>
+          world.ended.get(id)?.state === 'cancelled';
+        const what = judgeChange(kind, outcome, {
+          made: made.get(asked),
+          isExpired: asked.expired,
+          isNothing:
+            kind === 'edit'
+              ? !!asked.isNothing
+              : asked.meant.every(({ leftAt }) => leftAt <= asked.toldAt),
+          isCancelled
+        });
+        if (what) {
+          wrong.push(`${which}: ${what}`);
         }
       } else if (outcome === 'given' && !world.inputs.includes(codes[0])) {
         wrong.push(`${which}: said to be given, and was not`);
@@ -320,6 +353,9 @@ it('what the pages do at random is done once, in order, and told as it is', asyn
   const seeds = ONE
     ? [Number(ONE)]
     : Array.from({ length: SEEDS }, (_, index) => FIRST + index);
+  if (!ONE && !env.FIRST && !env.SEEDS) {
+    seeds.push(1411410);
+  }
   for (const seed of seeds) {
     wrong.push(...(await play(seed)).map(what => `seed ${seed}: ${what}`));
   }

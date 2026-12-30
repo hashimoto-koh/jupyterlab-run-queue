@@ -48,6 +48,10 @@ const MAX_MISSES = 10;
 const MAX_CHANGES = 5;
 /** Milliseconds after an end before looking at how its result was kept. */
 const REVIEW = 2500;
+/** The same while there is always more to look at. */
+const MAX_REVIEW = 15_000;
+/** Seconds before the notebook was opened that count as after: clocks are not exact. */
+const MARGIN = 1;
 
 /** Why a cell was not queued, or is not known to be. */
 export type Refusal =
@@ -86,8 +90,12 @@ export interface IRefused {
 
 /** How a change of what waits was answered. */
 export type ChangeOutcome =
-  /** Done; to the requests named, which may be none. */
-  | { requests: string[] }
+  /**
+   * Done; to the requests named, which may be none. `isPartial`: maybe to
+   * others too, as the server does not remember how it answered. If it names
+   * none then, nobody knows whether it changed anything.
+   */
+  | { requests: string[]; isPartial?: true }
   | {
       /**
        * `started`: it does not wait any more. `changed`: others change it too.
@@ -137,6 +145,8 @@ interface IPrepared {
    * server keeps no id of it: they tell what became of it.
    */
   named?: boolean;
+  /** Whether it is about all that waits when it is made, known here or not. */
+  isAll?: boolean;
   send: (
     client: QueueClient,
     kernelId: string,
@@ -241,9 +251,9 @@ export class NotebookQueue implements IDisposable {
     return this._applied;
   }
 
-  /** How often the server answered again after it had not. */
-  get returns(): number {
-    return this._returns;
+  /** Whether the runs are known that ended before the notebook was opened. */
+  get loaded(): boolean {
+    return this._loaded;
   }
 
   get kernelId(): string | null {
@@ -301,6 +311,50 @@ export class NotebookQueue implements IDisposable {
     return [
       ...new Set([...this._lastRuns.values(), ...this._lastDelivered.values()])
     ];
+  }
+
+  /** Whether an execution may have ended since the notebook was opened. */
+  isNew({ request_id }: IResult): boolean {
+    return !this._old.has(request_id);
+  }
+
+  /**
+   * Whether the document of the server had the outputs of an execution as the
+   * results were last read; null when it could not be read. One that is not open
+   * there has nothing.
+   */
+  isInDocument({ request_id }: IResult): boolean | null {
+    return this._inDocument.get(request_id) ?? null;
+  }
+
+  /** Emitted when a user put the outputs of an execution in its cell. */
+  get wasPut(): ISignal<this, IResult> {
+    return this._wasPut;
+  }
+
+  tellPut(result: IResult): void {
+    this._wasPut.emit(result);
+  }
+
+  /** Whether the cell shows something else, although its number may be the same. */
+  isMissed({ cell_id, request_id }: IResult): boolean {
+    return this._missed.get(cell_id) === request_id;
+  }
+
+  /** Say whether the outputs of an execution are in its cell. */
+  setMissed(result: IResult, isMissed: boolean): void {
+    if (this.isMissed(result) === isMissed) {
+      return;
+    }
+    if (isMissed) {
+      this._missed.set(result.cell_id, result.request_id);
+      if (this.isInDocument(result)) {
+        this._reviewSoon(MAX_REVIEW);
+      }
+    } else {
+      this._missed.delete(result.cell_id);
+    }
+    this._changed.emit();
   }
 
   /** The executions whose result the server does not keep any more. */
@@ -372,6 +426,7 @@ export class NotebookQueue implements IDisposable {
   stopAfterCurrent(): Promise<ChangeOutcome> {
     return this._change(queue => ({
       requests: queue.requests.filter(({ state }) => state === 'queued'),
+      isAll: true,
       send: (client, kernelId, generation, operationId) =>
         client.stopAfterCurrent(kernelId, generation, operationId)
     }));
@@ -427,14 +482,51 @@ export class NotebookQueue implements IDisposable {
     });
   }
 
-  /** Look again at how the results are kept. */
-  async review(): Promise<void> {
-    const { results, expired } = await (await this.client()).latest();
+  /** Look again at the last results of the cells, and at how they are kept. */
+  review(): Promise<void> {
+    return (this._reviewing ??= this._review().finally(() => {
+      this._reviewing = null;
+    }));
+  }
+
+  private async _review(): Promise<void> {
+    const { results, expired, now, document_unread } = await (
+      await this.client()
+    ).latest();
     if (this._disposed) {
       return;
     }
+    if (!this._loaded) {
+      this._loaded = true;
+      // By the clock of the server, which tells when a request ended. What is
+      // heard of later is new, whatever that clock does.
+      const openedAt = now - (performance.now() - this._createdAt) / 1000;
+      this._old = new Set(
+        results
+          .filter(({ ended }) => ended !== null && ended < openedAt - MARGIN)
+          .map(({ request_id }) => request_id)
+      );
+    }
     results.forEach(result => this._keep(result));
     this._expired = expired ?? [];
+    this._inDocument = new Map(
+      [...results, ...this._expired].map(({ request_id, in_document }) => [
+        request_id,
+        in_document ?? (document_unread ? null : false)
+      ])
+    );
+    if (document_unread) {
+      // Unlike a notebook that is not open there, it may answer the next time.
+      this._reviewSoon(this._unread);
+      this._unread = Math.min(this._unread * 2, MAX_REVIEW);
+    } else {
+      this._unread = REVIEW;
+      // Another page may clear outputs without running a cell. Retire a
+      // stale reload suggestion even if the queue revision never changes.
+      if ([...this._missed.values()].some(id => this._inDocument.get(id))) {
+        this._reviewSoon(MAX_REVIEW);
+      }
+    }
     this._changed.emit();
   }
 
@@ -851,9 +943,14 @@ export class NotebookQueue implements IDisposable {
                       kernelId,
                       queue.generation,
                       operationId,
-                      prepared.requests
+                      prepared
                     )
-                  : this._answered(client, kernelId, operationId)
+                  : this._answered(
+                      client,
+                      kernelId,
+                      queue.generation,
+                      operationId
+                    )
               ).catch(() => null);
               if (made && made !== 'no') {
                 return made;
@@ -882,13 +979,16 @@ export class NotebookQueue implements IDisposable {
   private async _answered(
     client: QueueClient,
     kernelId: string,
+    generation: string,
     operationId: string
   ): Promise<ChangeOutcome | 'no'> {
     try {
       return { requests: await client.changed(kernelId, operationId) };
     } catch (error) {
       if ((error as RequestError).reason === 'unknown_operation') {
-        return 'no';
+        // It forgets them when the kernel is restarted.
+        const now = await client.queue(kernelId, true);
+        return now.generation === generation ? 'no' : { reason: 'unconfirmed' };
       }
       throw error;
     }
@@ -906,9 +1006,9 @@ export class NotebookQueue implements IDisposable {
     kernelId: string,
     generation: string,
     operationId: string,
-    changed: IChanged[]
+    { requests: changed, isAll }: IPrepared
   ): Promise<ChangeOutcome | 'no' | null> {
-    const queue = await client.queue(kernelId);
+    const queue = await client.queue(kernelId, true);
     if (queue.generation !== generation) {
       return { reason: 'unconfirmed' };
     }
@@ -932,9 +1032,15 @@ export class NotebookQueue implements IDisposable {
         })
         .map(({ request_id }) => request_id);
     const isEdit = changed.some(({ digest }) => digest !== undefined);
+    const forgotten = changed.some(({ request_id }) => !now.has(request_id));
+    // What a stop took out may have been queued after this page looked.
+    const taken = (requests: string[]): ChangeOutcome =>
+      isAll || forgotten ? { requests, isPartial: true } : { requests };
     const ours = ids((_, { changed_by }) => changed_by === operationId);
     if (ours.length > 0) {
-      return { requests: isEdit ? changed.map(r => r.request_id) : ours };
+      return isEdit
+        ? { requests: changed.map(r => r.request_id) }
+        : taken(ours);
     }
     if (
       ids(
@@ -945,7 +1051,6 @@ export class NotebookQueue implements IDisposable {
     ) {
       return 'no';
     }
-    const forgotten = changed.some(({ request_id }) => !now.has(request_id));
     if (!isEdit) {
       // A stop may have been for cells of another page that nobody knew here.
       const others =
@@ -954,7 +1059,7 @@ export class NotebookQueue implements IDisposable {
       // Taken out by it or by another page: they do not wait, as was asked.
       return forgotten || others
         ? null
-        : { requests: ids((_, { state }) => state === 'cancelled') };
+        : taken(ids((_, { state }) => state === 'cancelled'));
     }
     if (ids((was, { version }) => version === was.version).length > 0) {
       return { reason: 'started' };
@@ -1154,37 +1259,54 @@ export class NotebookQueue implements IDisposable {
 
   // -- reading
 
+  /** @returns The queue as it is known now: what is older is not given back */
   private async _read(): Promise<IQueue> {
-    const kernelId = this.kernelId;
-    if (!kernelId) {
-      throw new RequestError(404, 'no_kernel', 'The notebook has no kernel.');
+    for (;;) {
+      const kernelId = this.kernelId;
+      if (!kernelId) {
+        throw new RequestError(404, 'no_kernel', 'The notebook has no kernel.');
+      }
+      const client = await this.client();
+      const read = (this._reads += 1);
+      const restarts = this._restarts;
+      const queue = await client.queue(kernelId);
+      if (
+        this._disposed ||
+        kernelId !== this.kernelId ||
+        // One asked for before a restart may tell of the kernel before it.
+        restarts !== this._restarts ||
+        this._restarting
+      ) {
+        return queue;
+      }
+      const known = this._queue;
+      if (known?.generation === queue.generation) {
+        // The server may have answered them in another order than asked.
+        const isNewer =
+          queue.revision === known.revision
+            ? read > this._applied
+            : queue.revision > known.revision;
+        if (isNewer) {
+          this._applied = Math.max(read, this._applied);
+          this._apply(queue, this._applied);
+        }
+        return this._queue!;
+      }
+      if (read > this._oldest) {
+        this._oldest = this._reads;
+        this._applied = Math.max(read, this._applied);
+        this._apply(queue, this._applied);
+        return queue;
+      }
+      // Of the kernel before or after the one that is known: ask again.
     }
-    const client = await this.client();
-    const read = (this._reads += 1);
-    const restarts = this._restarts;
-    const queue = await client.queue(kernelId);
-    if (
-      !this._disposed &&
-      kernelId === this.kernelId &&
-      // One asked for before a restart may tell of the kernel before it.
-      restarts === this._restarts &&
-      !this._restarting &&
-      read > this._applied &&
-      !this._isOlder(queue)
-    ) {
-      this._applied = read;
-      this._apply(queue, read);
-    }
-    return queue;
-  }
-
-  /** Whether the server answered this before what is known: reads overtake. */
-  private _isOlder({ generation, revision }: IQueue): boolean {
-    const known = this._queue;
-    return known?.generation === generation && revision < known.revision;
   }
 
   private _apply(queue: IQueue, read: number): void {
+    // Before the first look nothing is known; what is read next comes later.
+    if (this._queue ? this._isUnexplained(queue) : this._loaded) {
+      this._reviewSoon();
+    }
     if (this._generation?.id !== queue.generation) {
       this._generation = { id: queue.generation, restarts: this._restarts };
     }
@@ -1213,6 +1335,21 @@ export class NotebookQueue implements IDisposable {
       ([id, tracked]) => !listed.has(id) && tracked.since < read
     );
     this._changed.emit();
+  }
+
+  /**
+   * Whether a request may have come and gone since the last look: this page
+   * would never hear of it, and its cell would show the run before.
+   */
+  private _isUnexplained(queue: IQueue): boolean {
+    const known = this._queue;
+    if (known?.generation !== queue.generation) {
+      // Nor is it known what ran before the kernel was restarted.
+      return true;
+    }
+    const { last_seq, accepted } = known;
+    const listed = queue.requests.filter(({ seq }) => seq > last_seq).length;
+    return queue.accepted - accepted > listed;
   }
 
   /** Get how the requests that left the queue ended. */
@@ -1269,15 +1406,18 @@ export class NotebookQueue implements IDisposable {
           this._tracked.delete(id);
           if (result) {
             this._keep(result);
-            this._ended.emit(result);
-            // It is written to the disk after it ends.
-            clearTimeout(this._reviewTimer);
-            this._reviewTimer = setTimeout(() => {
-              void this.review().catch(() => undefined);
-            }, REVIEW);
-          } else {
-            this._forgotten.emit(id);
           }
+          // The answer to a batch may come after its cells were seen to end.
+          if (!this._told.has(id)) {
+            this._told.add(id);
+            if (result) {
+              this._ended.emit(result);
+            } else {
+              this._forgotten.emit(id);
+            }
+          }
+          // It is written to the disk after it ends.
+          this._reviewSoon();
           tracked.outcome?.resolve(
             result
               ? { kind: 'ended', result }
@@ -1290,6 +1430,33 @@ export class NotebookQueue implements IDisposable {
       // The document is not known yet.
     } finally {
       this._collecting = false;
+    }
+  }
+
+  /** Read the last results once it is quiet, or it was asked for long ago. */
+  private _reviewSoon(delay = REVIEW): void {
+    if (this._disposed) {
+      return;
+    }
+    const now = Date.now();
+    this._reviewBy ??= now + MAX_REVIEW;
+    clearTimeout(this._reviewTimer);
+    this._reviewTimer = setTimeout(
+      () => void this._reviewNow(delay),
+      Math.min(delay, Math.max(this._reviewBy - now, 0))
+    );
+  }
+
+  private async _reviewNow(delay: number): Promise<void> {
+    this._reviewBy = null;
+    // One that is on its way may have been answered before.
+    await this._reviewing?.catch(() => undefined);
+    try {
+      await this.review();
+    } catch (error) {
+      if (mayReadLater(error)) {
+        this._reviewSoon(delay * 2);
+      }
     }
   }
 
@@ -1325,16 +1492,19 @@ export class NotebookQueue implements IDisposable {
     this._again = false;
     let next = IDLE;
     try {
-      if (!this._loaded) {
-        await this.review();
-        this._loaded = true;
-      }
+      let failure: unknown = null;
       if (this.kernelId) {
-        await this._read();
+        await this._read().catch(error => (failure = error));
+      }
+      if (!this._loaded) {
+        // After the queue: what ended before is there, and later is noticed.
+        await this.review();
+      }
+      if (failure) {
+        throw failure;
       }
       if (this._failures > 0) {
         this._failures = 0;
-        this._returns += 1;
         this._changed.emit();
       }
       const elsewhere = ([, { kernelId }]: [string, ITracked]): boolean =>
@@ -1352,6 +1522,9 @@ export class NotebookQueue implements IDisposable {
       next = Math.min(RETRY * 2 ** this._failures, MAX_RETRY);
       if (error instanceof RequestError && error.reason === 'not_attached') {
         // The kernel is gone, and its requests with it.
+        if (this._queue) {
+          this._reviewSoon();
+        }
         this._queue = null;
         this._changed.emit();
         void this._collect(() => true);
@@ -1367,6 +1540,9 @@ export class NotebookQueue implements IDisposable {
   private _forgotten = new Signal<this, string>(this);
   private _refused = new Signal<this, IRefused>(this);
   private _submitting = new Signal<this, string[]>(this);
+  private _wasPut = new Signal<this, IResult>(this);
+  /** How long to wait for a document that the server could not read. */
+  private _unread = REVIEW;
   private _disposed = false;
   private _client: QueueClient | null = null;
 
@@ -1380,17 +1556,30 @@ export class NotebookQueue implements IDisposable {
   private _queue: IQueue | null = null;
   private _reads = 0;
   private _applied = 0;
+  /** The last read that was asked before the present generation was known. */
+  private _oldest = 0;
   private _tracked = new Map<string, ITracked>();
+  /** The requests whose end was told. */
+  private readonly _told = new Set<string>();
   private _collecting = false;
   private _lastRuns = new Map<string, IResult>();
   private _lastDelivered = new Map<string, IResult>();
   private _expired: IExpired[] = [];
   private _reviewTimer: ReturnType<typeof setTimeout> | undefined;
+  /** When the results are read at the latest, once something asks for it. */
+  private _reviewBy: number | null = null;
+  private _reviewing: Promise<void> | null = null;
+  private readonly _createdAt = performance.now();
+  /** What had ended before that, as far as is known. */
+  private _old = new Set<string>();
+  /** Whether the document of the server has the outputs of a request. */
+  private _inDocument = new Map<string, boolean | null>();
+  /** By cell, the last request whose outputs are known not to be there. */
+  private _missed = new Map<string, string>();
 
   private _timer: ReturnType<typeof setTimeout> | undefined;
   private _delay = FAST;
   private _failures = 0;
-  private _returns = 0;
   private _polling = false;
   private _again = false;
   private _loaded = false;

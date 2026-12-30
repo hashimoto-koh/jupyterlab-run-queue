@@ -17,7 +17,7 @@ import { ServerConnection } from '@jupyterlab/services';
 import { codeDigest } from '../digest';
 import { NotebookQueue, seenCell } from '../notebookQueue';
 import { KernelSubmissionQueue } from '../submissionQueue';
-import { fakeSession } from './fakeServer';
+import { fakeSession, sizeOf } from './fakeServer';
 
 /** Numbers that follow from a seed. */
 export class Random {
@@ -110,8 +110,14 @@ export interface IAsked {
   names: string[];
   /** How each part ended; `undefined` until it did. */
   outcomes: any[];
+  /** When the user was told of the last one. */
+  toldAt: number;
   /** Whether what was sent of it may still arrive: the user knows. */
   abandoned: boolean;
+  /** The requests that waited where it was asked for, whatever the page knew. */
+  meant: any[];
+  /** Whether an edit found nothing to change, when it was last prepared. */
+  isNothing?: boolean;
   /** Whether the server said that its id is too old. */
   expired: boolean;
   /** Why the server refused it, at the last try. */
@@ -148,6 +154,8 @@ export interface IDocument {
   update(request: any, index: number, before: any): void;
   /** `ended` is false when the kernel went. */
   end(request: any, ended: boolean): void;
+  /** Whether it says that it has the outputs of a request. */
+  has(request: any): boolean;
 }
 
 /** What may happen to a request. */
@@ -195,6 +203,12 @@ export class World {
   faulty = true;
   /** How long the code takes, as a multiple of the usual. */
   pace = 1;
+  /** How long the results take to come, in milliseconds. */
+  lag = 0;
+  /** Whether the shared document cannot be read now. */
+  isUnread = false;
+  /** How much the clock of the server was set back, in seconds. */
+  behind = 0;
   active: any[] = [];
   readonly ended = new Map<string, any>();
   readonly effects: IEffect[] = [];
@@ -264,6 +278,7 @@ export class World {
     if (path[4] === 'input') {
       this.sentInputs.push(content.value);
     }
+    const lag = path[2] === 'results' && !path[3] ? this.lag : 0;
     const answer = (): { status: number; text: string } => {
       let status = 200;
       let result: any;
@@ -296,7 +311,9 @@ export class World {
 
     if (!this.faulty) {
       await wait(1 + random.below(20));
-      return respond(answer());
+      const answered = answer();
+      await wait(lag);
+      return respond(answered);
     }
     await wait(random.delay(60));
     const { faults, readFaults, fates } = this.options;
@@ -322,7 +339,7 @@ export class World {
       }
     }
     const answered = answer();
-    await wait(random.delay(60));
+    await wait(lag + random.delay(60));
     return respond(answered);
   }
 
@@ -345,9 +362,15 @@ export class World {
           generation: this._name,
           epoch: this._epoch(),
           revision: this._revision,
-          time: ++this._clock,
+          last_seq: this._seq,
+          accepted: this.requests.filter(r => r.generation === this._name)
+            .length,
           other_execution_active: false,
-          requests: this.active.map(summary)
+          requests: this.active.map(request =>
+            query.get('changes')
+              ? { ...summary(request), changed_by: request.changed_by }
+              : summary(request)
+          )
         };
       case 'results': {
         const request =
@@ -365,8 +388,11 @@ export class World {
               this._submit(body, asked!)
             );
       case 'stop-after-current':
-        return this._once(body.operation_id, body.generation, true, () =>
-          this._take(() => true, asked!, body.operation_id)
+        return this._once(
+          body.operation_id,
+          body.generation,
+          true,
+          () => () => this._take(() => true, asked!, body.operation_id)
         );
       case 'requests':
         return this._input(id, body, asked!);
@@ -419,7 +445,8 @@ export class World {
     generation: string,
     /** Whether it takes requests out: it is done when others are refused. */
     reserved: boolean,
-    act: () => any
+    /** Refuses it, or gives what does it. */
+    prepare: () => () => any
   ): any {
     if (generation !== this._name) {
       refuse(409, 'generation_mismatch');
@@ -430,6 +457,7 @@ export class World {
       return refuse(410, 'epoch_expired');
     }
     if (!done.has(id)) {
+      const act = prepare();
       const known = [...this._operations.values()];
       const count = known.reduce((sum, { size }) => sum + size, 0);
       if (count + 1 > this.options.operations * (reserved ? 1 : 0.9)) {
@@ -445,10 +473,14 @@ export class World {
     return done.get(id);
   }
 
-  private _submit({ cells, batch_id }: any, asked: IAsked): any {
+  private _submit({ cells, batch_id }: any, asked: IAsked): () => any {
     if (this.active.length + cells.length > this.options.limit) {
       refuse(429, 'queue_full', 1);
     }
+    return () => this._add(cells, batch_id, asked);
+  }
+
+  private _add(cells: any[], batch_id: string, asked: IAsked): any {
     const requests = cells.map((cell: any) => ({
       request_id: `r${++this._seq}`,
       batch_id,
@@ -465,7 +497,6 @@ export class World {
       name: cell.code,
       outputs: [],
       clears: 0,
-      emptied: 0,
       execution_count: null,
       started: null,
       ended: null
@@ -479,13 +510,14 @@ export class World {
   private _take(
     which: (request: any) => boolean,
     asked: IAsked,
-    operationId: string | null = null
+    /** One that is taken out by its own id keeps who edited it. */
+    operationId?: string
   ): any {
     const taken = this.active.filter(r => r.state === 'queued' && which(r));
     this._changed(asked, taken);
     this.active = this.active.filter(r => !taken.includes(r));
     for (const request of taken) {
-      request.changed_by = operationId;
+      request.changed_by = operationId ?? request.changed_by;
       this._end(request, 'cancelled');
     }
     return { removed: taken.map(r => r.request_id) };
@@ -510,7 +542,7 @@ export class World {
     method: string,
     { cells, operation_id }: any,
     asked: IAsked
-  ): any {
+  ): () => any {
     const found = cells.flatMap(({ cell_id, requests, code }: any) => {
       const waiting = this.active.filter(
         r => r.cell_id === cell_id && r.state === 'queued'
@@ -526,12 +558,17 @@ export class World {
       return waiting.map(request => ({ request, code }));
     });
     if (method !== 'PATCH') {
-      return this._take(
-        r => found.some((f: any) => f.request === r),
-        asked,
-        operation_id
-      );
+      return () =>
+        this._take(
+          r => found.some((f: any) => f.request === r),
+          asked,
+          operation_id
+        );
     }
+    return () => this._edit(found, operation_id, asked);
+  }
+
+  private _edit(found: any[], operation_id: string, asked: IAsked): any {
     this._changed(
       asked,
       found.map((f: any) => f.request)
@@ -578,9 +615,10 @@ export class World {
     const kept = ended.filter(r => !r.forgotten);
     if (id) {
       const found = this.ended.get(id) ?? refuse(404, 'unknown_request');
+      const superseded = this._ranAgain(found);
       return found.forgotten
         ? refuse(410, 'result_expired')
-        : this._whole(found);
+        : { ...this._whole(found), superseded };
     }
     const ids = query.getAll('request_id');
     const batch = query.get('batch_id');
@@ -611,14 +649,31 @@ export class World {
         reason: 'total_limit',
         document_updated: true
       }));
-    return { results: results.map(result), expired };
+    const has = (r: any): any => ({
+      ...r,
+      in_document: this.isUnread ? null : (this.document?.has(r) ?? null)
+    });
+    return {
+      results: results.map(result).map(has),
+      expired: expired.map(has),
+      now: this._now(),
+      document_unread: this.isUnread
+    };
+  }
+
+  /** Whether the cell of a request was run again since. */
+  private _ranAgain({ cell_id, seq }: any): boolean {
+    return this.requests.some(
+      r =>
+        r.cell_id === cell_id &&
+        r.seq > seq &&
+        (this.ended.has(r.request_id) ? r.delivered : r.state !== 'queued')
+    );
   }
 
   /** The answer about one request. */
   private _whole(request: any): any {
-    const { cell_id, request_id, outputs } = request;
-    const is_latest = this.latest.get(cell_id) === request_id;
-    return { ...result(request), is_latest, outputs };
+    return { ...result(request), outputs: request.outputs };
   }
 
   private _changed(asked: IAsked, requests: any[]): void {
@@ -634,10 +689,31 @@ export class World {
 
   // -- the kernel
 
+  /** The order of what happens: much of it does in the same millisecond. */
+  moment(): number {
+    return ++this._moment;
+  }
+
+  /** When the epoch that is given now comes to its end. */
+  epochEnd(): number {
+    this._epoch();
+    return this._epochs[this._epochs.length - 1].end;
+  }
+
+  /** The clock of the server: every look at it is later than the one before. */
+  private _now(): number {
+    const now = Date.now() / 1000 - this.behind;
+    return (this._clock = Math.max(this._clock + 1e-6, now));
+  }
+
   private _end(request: any, state: string): void {
     request.state = state;
     request.input_id = null;
-    request.ended = ++this._clock;
+    request.ended = this._now();
+    request.leftAt ??= ++this._moment;
+    if (request.delivered) {
+      request.document_updated = !!this.document && !request.broken;
+    }
     request.forgotten =
       this.faulty && this.random.chance(this.options.forgotten);
     this.ended.set(request.request_id, request);
@@ -702,8 +778,9 @@ export class World {
       this._work();
     };
     request.state = 'running';
-    request.started = ++this._clock;
+    request.started = this._now();
     request.startedAt = Date.now();
+    request.leftAt = ++this._moment;
     this._revision += 1;
     await wait(200);
     if (isGone()) {
@@ -714,6 +791,7 @@ export class World {
     }
     this.executions.push(request.code);
     request.delivered = true;
+    request.deliveredAt = Date.now();
     this.latest.set(request.cell_id, request.request_id);
     this._revision += 1;
     this.document?.start(request);
@@ -772,6 +850,7 @@ export class World {
   private _inputCount = 0;
   private _updateCount = 0;
   private _clock = 0;
+  private _moment = 0;
   private _epochs: { name: string; end: number }[] = [];
   private _epochCount = 0;
   private readonly _operations = new Map<string, Map<string, any>>();
@@ -779,10 +858,10 @@ export class World {
 
 /** What a list says of a request. */
 function summary(request: any): any {
-  const { request_id, batch_id, cell_id, seq, version, changed_by } = request;
+  const { request_id, batch_id, cell_id, seq, version } = request;
   const { state, delivered } = request;
   return {
-    ...{ request_id, batch_id, cell_id, seq, version, changed_by },
+    ...{ request_id, batch_id, cell_id, seq, version },
     ...{ state, delivered },
     input_id: request.input_id,
     code_digest: codeDigest(request.code).slice(0, 16),
@@ -793,14 +872,15 @@ function summary(request: any): any {
 function result(request: any): any {
   return {
     ...summary(request),
+    changed_by: request.changed_by,
     kernel_id: 'k1',
     generation: request.generation,
     detail: null,
     execution_count: request.execution_count,
     clears: request.clears,
-    emptied: request.emptied,
-    document_updated: true,
+    document_updated: request.document_updated ?? null,
     outputs_incomplete: false,
+    ...sizeOf(request.outputs),
     code_digest: codeDigest(request.code),
     started: request.started,
     ended: request.ended
@@ -863,12 +943,14 @@ export class Page {
     this._change(
       'edit',
       cells.map(([, code]) => code),
-      () =>
-        this.queue.edit(queue =>
-          cells
+      asked =>
+        this.queue.edit(queue => {
+          const edits = cells
             .map(([id, code]) => ({ ...seenCell(queue, id), code, tags: [] }))
-            .filter(({ requests }) => requests.length > 0)
-        )
+            .filter(({ requests }) => requests.length > 0);
+          asked.isNothing = edits.length === 0;
+          return edits;
+        })
     );
   }
 
@@ -956,6 +1038,13 @@ export class Page {
       names,
       outcomes: (kind === 'submit' ? names : [0]).map(() => undefined),
       abandoned: false,
+      meant: this.world.active.filter(
+        ({ state, request_id, cell_id }) =>
+          state === 'queued' &&
+          (kind === 'stop' ||
+            names.includes(kind === 'remove' ? request_id : cell_id))
+      ),
+      toldAt: 0,
       expired: false,
       refusal: null
     };
@@ -971,6 +1060,7 @@ export class Page {
   private _note(asked: IAsked, index: number, outcome: Promise<any>): void {
     void outcome.then(value => {
       asked.outcomes[index] = value;
+      asked.toldAt = this.world.moment();
       this.onOutcome?.(asked);
     });
   }
@@ -980,10 +1070,10 @@ export class Page {
   private _change(
     kind: IAsked['kind'],
     names: string[],
-    change: () => Promise<any>
+    change: (asked: IAsked) => Promise<any>
   ): void {
     const asked = this._ask(kind, names);
-    this._note(asked, 0, change());
+    this._note(asked, 0, change(asked));
     this._bind(asked);
   }
 

@@ -292,6 +292,36 @@ describe('NotebookCellServerExecutor.runCell', () => {
     }
   });
 
+  it.each(['no kernel is chosen', 'there is no session'])(
+    'leaves the cells alone when %s, and says that they did not run',
+    async why => {
+      const runs = [createRun('a', 'A'), createRun('', 'B')];
+      const selectKernel = jest.fn(async () => undefined);
+      sessionContext.hasNoKernel = true;
+      sessionContext.startKernel = jest.fn(async () => true);
+      const ended = follow(
+        runs.map(({ options }) =>
+          executor.runCell({
+            ...options,
+            sessionDialogs: { selectKernel },
+            ...(why === 'there is no session' && { sessionContext: undefined })
+          })
+        )
+      );
+      await settle(1000);
+
+      expect(selectKernel).toHaveBeenCalledTimes(
+        why === 'there is no session' ? 0 : 1
+      );
+      expect(ended).toEqual([false, false]);
+      for (const { clearExecution, onCellExecuted } of runs) {
+        expect(clearExecution).not.toHaveBeenCalled();
+        expect(onCellExecuted).not.toHaveBeenCalled();
+      }
+      expect(server.submitted()).toEqual([]);
+    }
+  );
+
   it('starts one kernel for the gestures made before it is there', async () => {
     sessionContext.hasNoKernel = true;
     const { session } = sessionContext;

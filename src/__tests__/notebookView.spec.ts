@@ -5,19 +5,20 @@
  */
 
 /*
- * The notebooks whose outputs the page writes: those that are not shared, and
- * the shared ones with the recovery setting. The models of the cells are those
- * of JupyterLab; what the kernel's server writes in a shared one is written here.
+ * The page writes the outputs of a notebook that is not shared. In a shared one
+ * it writes nothing, and tells when the server's do not come. The models of the
+ * cells are those of JupyterLab; what the server writes is written here.
  */
 
-import { createStandaloneCell, ISharedCodeCell } from '@jupyter/ydoc';
+import { ISharedCodeCell, YNotebook } from '@jupyter/ydoc';
 import type { CodeCell } from '@jupyterlab/cells';
 import { Signal } from '@lumino/signaling';
+import { setLastRun } from '../executionMetadata';
 import { NotebookQueue } from '../notebookQueue';
 import { NotebookView } from '../notebookView';
-import { setOutputRecoveryEnabled } from '../settings';
+import { correctCellChanges } from '../outputChanges';
 import { KernelSubmissionQueue } from '../submissionQueue';
-import { clearOutputs, fakeCell, fakePanel } from './fakeNotebook';
+import { clearOutputs, fakeCell, fakeModel, fakePanel } from './fakeNotebook';
 import { FakeServer, fakeSession, Reply, settle } from './fakeServer';
 import { advance } from './simulation';
 
@@ -42,23 +43,30 @@ const show = (text: string): any => ({
 });
 
 function createCell(id: string): CodeCell {
+  const notebook = new YNotebook();
+  // As the pages do.
+  correctCellChanges(notebook);
   return fakeCell(
-    createStandaloneCell({
+    notebook.insertCell(0, {
       cell_type: 'code',
       id,
       source: `code ${id}`
-    } as any) as ISharedCodeCell
+    }) as unknown as ISharedCodeCell
   );
 }
 
-async function open(collaborative: boolean): Promise<void> {
-  setOutputRecoveryEnabled(collaborative);
+async function open(
+  collaborative: boolean,
+  /** What the notebook has when it is opened. */
+  before: { outputs: any[]; count: number } | null = null
+): Promise<void> {
   cell = createCell('A');
   shared = cell.model.sharedModel as ISharedCodeCell;
-  const model: any = {
-    collaborative,
-    sharedModel: { getState: () => 'doc-1' }
-  };
+  if (before) {
+    shared.setOutputs(before.outputs);
+    shared.execution_count = before.count;
+  }
+  const model = fakeModel(collaborative);
   panel = fakePanel(model, [cell]);
   queue = new NotebookQueue(
     model,
@@ -99,7 +107,6 @@ function says(outputs: any[], extra: object = {}): void {
 /** What the server writes in a shared notebook. */
 const writes = {
   start: (id: string) => {
-    server.latest.set('A', id);
     shared.transact(() => {
       shared.setOutputs([]);
       shared.execution_count = null;
@@ -108,21 +115,30 @@ const writes = {
     });
   },
   outputs: (...outputs: any[]) => shared.setOutputs(outputs),
-  /** A whole run in one change, as when the page was not connected. */
-  run: (id: string, count: number, ...outputs: any[]) => {
-    server.latest.set('A', id);
-    shared.transact(() => {
-      shared.setOutputs(outputs);
-      shared.execution_count = count;
-    });
-  },
-  end: (count: number) =>
+  /** The end of a run; what says that all of it came is in the same change. */
+  end: (id: string, count: number) => {
     shared.transact(() => {
       shared.execution_count = count;
       shared.executionState = 'idle';
       shared.deleteMetadata(MARK);
-    })
+    });
+    writes.mark(id);
+  },
+  mark: (id: string) =>
+    panel.context.model.sharedModel.setState(`${MARK}:A`, id),
+  /** A whole run in one change, as when the page was not connected. */
+  run: (id: string, count: number, ...outputs: any[]) => {
+    shared.transact(() => {
+      shared.setOutputs(outputs);
+      shared.execution_count = count;
+    });
+    writes.mark(id);
+  }
 };
+
+/** What is said under the cell. */
+const note = (): string =>
+  cell.node.querySelector('.jp-RunQueue-note')?.textContent ?? '';
 
 const userClears = (): void => clearOutputs(panel, cell);
 
@@ -150,6 +166,8 @@ function hold(which: RegExp): () => void {
   };
   return () => go();
 }
+const KEPT =
+  'The outputs of the last execution are kept on the server, not in this notebook. Show';
 const RESULT = /documents\/.*\/results\/./;
 
 beforeEach(() => {
@@ -160,471 +178,490 @@ beforeEach(() => {
 afterEach(() => {
   panel.disposed.emit(undefined);
   queue.dispose();
-  setOutputRecoveryEnabled(false);
   jest.useRealTimers();
 });
 
-describe('a shared notebook with the recovery setting', () => {
+describe('a shared notebook', () => {
   beforeEach(() => open(true));
 
-  it('gets what the document does not bring', async () => {
+  /** What the document brings of a whole run, one change after the other. */
+  const brings = (id: string, count: number, ...outputs: any[]): void => {
+    writes.start(id);
+    writes.outputs(...outputs);
+    writes.end(id, count);
+  };
+  const asked = (): number =>
+    server.calls.filter(({ path }) => RESULT.test(path)).length;
+
+  it('is written by the server only, and says when nothing came', async () => {
+    const changed = jest.fn();
+    shared.changed.connect(changed);
     await run();
     says([print('one ')]);
     await settle(5000);
-    expect(shows()[0]).toBe('one ');
-    server.end('succeeded', { outputs: [print('one '), print('two')] });
+    server.end('succeeded', { outputs: [print('one two')] });
     await settle(5000);
-    expect(shows()).toEqual(['one two', 1, 'idle']);
+    expect(note()).toBe('');
+    await settle(10_000);
+    expect(shows()).toEqual(['', null, 'idle']);
+    expect(changed).not.toHaveBeenCalled();
+    expect(note()).toMatch(/did not come to this page.*Show$/);
+
+    // They come after all.
+    brings('r1', 1, print('one two'));
+    await settle(100);
+    expect(note()).toBe('');
+    expect(asked()).toBe(0);
   });
 
-  it('gets it also when an older run left its mark', async () => {
+  it('says it when only the start came', async () => {
     await run();
     writes.start('r1');
-    server.end('succeeded', { outputs: [] });
+    writes.outputs(print('one '));
+    server.end('succeeded', { outputs: [print('one two')] });
+    await settle(15_000);
+    expect(shows()[0]).toBe('one ');
+    expect(note()).toMatch(/did not come to this page/);
+  });
+
+  describe('when a cell gets the number that it had before', () => {
+    beforeEach(async () => {
+      await run();
+      brings('r1', 1, print('old'));
+      server.end('succeeded', { outputs: [print('old')] });
+      await settle(15_000);
+      expect(note()).toBe('');
+      server.restart();
+      queue.refresh();
+      await settle(1000);
+      await run();
+    });
+
+    it('says that its outputs are older', async () => {
+      server.end('succeeded', { outputs: [print('new')] });
+      await settle(15_000);
+      expect(shows()).toEqual(['old', 1, 'idle']);
+      expect(note()).toMatch(/did not come to this page/);
+      // Whatever else changes there.
+      shared.setMetadata('note', 1);
+      shared.setOutputs([print('still old')]);
+      await settle(5000);
+      expect(note()).toMatch(/did not come to this page/);
+      writes.run('r2', 1, print('new'));
+      await settle(100);
+      expect(note()).toBe('');
+    });
+
+    it.each(['step by step', 'at once', 'and are the same'])(
+      'says nothing when the new ones come %s',
+      async how => {
+        const text = how === 'and are the same' ? 'old' : 'new';
+        (how === 'step by step' ? brings : writes.run)('r2', 1, print(text));
+        server.end('succeeded', { outputs: [print(text)] });
+        await settle(15_000);
+        expect(shows()).toEqual([text, 1, 'idle']);
+        expect(note()).toBe('');
+      }
+    );
+
+    it('says that the result is not kept either', async () => {
+      server.end('succeeded', { outputs: [print('new')] });
+      await settle(2000);
+      server.forget('r2');
+      await settle(15_000);
+      expect(note()).toMatch(/did not come.*does not keep them any more\.$/);
+    });
+  });
+
+  it('tells of a run that did not come, whatever came before', async () => {
+    await run();
+    brings('r1', 1, print('old'));
+    server.end('succeeded', { outputs: [print('old')] });
+    await settle(15_000);
+    // The page gets nothing of the next two, and the number is used again.
+    await run();
+    server.end('succeeded', { outputs: [print('second')], execution_count: 2 });
+    await settle(15_000);
+    expect(note()).toMatch(/did not come to this page/);
+    server.restart();
+    queue.refresh();
     await settle(1000);
     await run();
-    says([print('one')]);
-    await settle(5000);
-    expect(shows()[0]).toBe('one');
-    server.end('succeeded', { outputs: [print('one')], execution_count: 2 });
-    await settle(5000);
-    expect(shows()).toEqual(['one', 2, 'idle']);
+    server.end('succeeded', { outputs: [print('new')] });
+    await settle(20_000);
+    expect(shows()).toEqual(['old', 1, 'idle']);
+    expect(note()).toMatch(/did not come to this page/);
   });
 
-  it.each(['runs', 'ended'])(
-    'a result that comes late does not replace a newer run that %s',
-    async state => {
+  // The document gives a page all or nothing of what came before the mark. As
+  // long as it is not there, nothing else is taken for it.
+  const part = (text: string): any[] => [print(text)];
+  it.each([
+    ['its number', () => undefined, { outputs: part('A') }],
+    [
+      'the last of what came after the code cleared',
+      () => {
+        writes.outputs(show('1'));
+        writes.outputs();
+        writes.outputs(show('3'));
+      },
+      { outputs: [show('2'), show('3')], clears: 1 }
+    ],
+    [
+      'a part of what came after the user cleared',
+      () => {
+        writes.outputs(show('1'));
+        userClears();
+        writes.outputs(print('part'));
+      },
+      { outputs: [show('1'), print('partial')] }
+    ],
+    [
+      'nothing after the code and the user cleared at the same time',
+      () => {
+        writes.outputs(show('1'));
+        writes.outputs();
+        userClears();
+      },
+      { outputs: [show('2')], clears: 1 }
+    ]
+  ] as [string, () => void, object][])(
+    'says it when all that came of a run is %s',
+    async (_, some, result) => {
       await run();
       writes.start('r1');
-      writes.outputs(print('A'));
-      const go = hold(RESULT);
-      server.end('succeeded', { outputs: [print('A'), print(' more')] });
-      await settle(3000);
-      // Another page runs it; this one has not read the queue since.
-      writes.start('r2');
-      writes.outputs(print('B'));
-      if (state === 'ended') {
-        writes.end(2);
-      }
-      const before = shows();
-      go();
+      some();
+      shared.transact(() => {
+        shared.execution_count = 1;
+        shared.deleteMetadata(MARK);
+      });
+      server.end('succeeded', result);
+      await settle(23_000);
+      expect(note()).toMatch(/did not come to this page. Reload.*Show$/);
+      writes.mark('r1');
       await settle(100);
-      expect(shows()).toEqual(before);
-      await settle(5000);
-      expect(shows()).toEqual(before);
+      expect(note()).toBe('');
     }
   );
 
-  it.each(['held', 'asked for'])(
-    'a result does not replace a newer run that the page did not see start (when it is %s)',
-    async when => {
-      await run();
-      const go = hold(when === 'held' ? RESULT : /nothing/);
-      server.end('succeeded', { outputs: [print('A')] });
-      if (when === 'asked for') {
-        writes.run('r2', 2, print('B'));
-      }
-      await settle(3000);
-      if (when === 'held') {
-        writes.run('r2', 2, print('B'));
-      }
-      go();
-      await settle(20_000);
-      expect(shows()).toEqual(['B', 2, 'idle']);
-    }
-  );
-
-  it('a result does not replace a run of a kernel that counts from the start', async () => {
-    await run();
-    const go = hold(RESULT);
-    server.end('succeeded', { outputs: [print('A')], execution_count: 5 });
-    await settle(3000);
-    writes.run('r2', 1, print('B'));
-    go();
-    await settle(20_000);
-    expect(shows()).toEqual(['B', 1, 'idle']);
-  });
-
-  it('writes nothing when the server does not know what ran last', async () => {
+  it('says it when a run lost its mark and has no number', async () => {
     await run();
     writes.start('r1');
-    writes.outputs(print('B'));
-    // It was started again, and forgot what ran.
-    server.latest.clear();
-    server.end('succeeded', { outputs: [print('A')] });
-    await settle(20_000);
-    expect(shows()[0]).toBe('B');
+    writes.outputs(print('part'));
+    shared.deleteMetadata(MARK);
+    server.end('succeeded', { outputs: [print('partial')] });
+    await settle(23_000);
+    expect(note()).toMatch(/did not come to this page/);
   });
 
   it.each([
-    ['this page', 'before'],
-    ['this page', 'after'],
-    ['another view', 'after'],
-    ['another page', 'before'],
-    ['another page', 'after']
+    ['this page', 'while it runs', 0],
+    ['this page', 'while it runs', 1],
+    ['another page', 'while it runs', 0],
+    ['another page', 'while it runs', 1],
+    ['this page', 'at its end', 0],
+    ['another page', 'at its end', 0],
+    ['another page', 'while this one is not connected', 0]
   ])(
-    'what is cleared on %s stays so, %s the news of the end of a run whose start it did not see',
-    async (where, when) => {
-      const clear = (): void => {
-        if (where === 'this page') {
-          userClears();
-        } else if (where === 'another view') {
-          const other = Object.create(cell);
-          clearOutputs(fakePanel(panel.context.model, [other]), other);
-        } else {
-          shared.setOutputs([]);
-        }
-      };
+    'says nothing of what %s cleared %s (the code did %s times)',
+    async (who, when, clears) => {
+      const clear = (): void =>
+        who === 'this page' ? userClears() : cell.model.clearExecution();
       await run();
-      // The outputs are there, and neither its mark nor its number.
-      shared.setOutputs([print('A')]);
-      if (when === 'before') {
-        clear();
+      if (when === 'while this one is not connected') {
+        writes.run('r1', 1);
+        shared.execution_count = null;
+      } else {
+        writes.start('r1');
+        if (clears) {
+          writes.outputs(show('0'));
+          writes.outputs();
+        }
+        writes.outputs(show('1'));
+        if (when === 'while it runs') {
+          clear();
+          writes.outputs(show('2'));
+        }
+        writes.end('r1', 1);
+        if (when === 'at its end') {
+          clear();
+        }
       }
-      server.end('succeeded', { outputs: [print('A')] });
-      await settle(1000);
-      if (when === 'after') {
-        clear();
-      }
-      await settle(20_000);
-      expect(shows()[0]).toBe('');
-      // The next run is not concerned.
+      server.end('succeeded', { outputs: [show('1'), show('2')], clears });
+      await settle(15_000);
+      expect(note()).toBe('');
+      expect(asked()).toBe(0);
+
+      // That was about this run only.
       await run();
       server.end('succeeded', { outputs: [print('B')], execution_count: 2 });
-      await settle(5000);
-      expect(shows()).toEqual(['B', 2, 'idle']);
-    }
-  );
-
-  it.each(['before', 'after'])(
-    'a display that another cell updates %s the page looks again stays so',
-    async when => {
-      await run();
-      writes.start('r1');
-      writes.end(1);
-      server.end('succeeded', { outputs: [show('old')] });
-      await settle(200);
-      expect(shows()[0]).toBe('old');
-      await settle(when === 'before' ? 500 : 15_000);
-      server.ended[0].outputs = [show('updated')];
-      writes.outputs(show('updated'));
       await settle(20_000);
-      expect(shows()).toEqual(['updated', 1, 'idle']);
+      expect(note()).toMatch(/did not come to this page/);
     }
   );
 
-  it('a display that changes while its result is asked for is up to date', async () => {
+  it('says nothing of what was cleared before the queue tells of a restart', async () => {
     await run();
-    writes.start('r1');
-    const go = hold(RESULT);
-    server.end('succeeded', { outputs: [show('old'), show('more')] });
-    await settle(3000);
-    // The answer on its way is older than that.
-    server.ended[0].outputs = [show('updated'), show('more')];
-    writes.outputs(show('updated'));
-    go();
-    await settle(20_000);
-    expect(shows()).toEqual(['updated|more', 1, 'idle']);
+    brings('r1', 1, print('old'));
+    server.end('succeeded', { outputs: [print('old')] });
+    await settle(15_000);
+    server.restart();
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', { outputs: [print('new')] });
+    writes.run('r2', 1, print('new'));
+    userClears();
+    await settle(35_000);
+    expect(queue.lastDelivered('A')?.request_id).toBe('r2');
+    expect(note()).toBe('');
   });
 
-  it('what another page wrote too is there once, however late it comes', async () => {
+  it('every page is told that a user put them in the cell', async () => {
     await run();
-    writes.start('r1');
-    server.end('succeeded', { outputs: [show('1'), print('2\n')] });
-    await settle(60_000);
-    expect(shows()[0]).toBe('1|2\n');
-    writes.outputs(show('1'), print('2\n'), show('1'), print('2\n'));
-    await settle(10_000);
-    expect(shows()).toEqual(['1|2\n', 1, 'idle']);
-    writes.outputs(show('1'), print('2\n2\n'));
-    await settle(10_000);
-    expect(shows()).toEqual(['1|2\n', 1, 'idle']);
-  });
-
-  it('what another page wrote of an older run goes, however late it comes', async () => {
-    await run();
-    server.end('succeeded', { outputs: [show('A')] });
-    await settle(1000);
-    await run();
-    writes.start('r2');
-    server.end('succeeded', { outputs: [show('B')], execution_count: 2 });
-    await settle(60_000);
-    expect(shows()).toEqual(['B', 2, 'idle']);
-    // It was not connected when it wrote.
-    writes.outputs(show('A'), show('B'));
-    await settle(10_000);
-    expect(shows()).toEqual(['B', 2, 'idle']);
-    for (const count of [1, null]) {
-      shared.execution_count = count;
-      await settle(10_000);
-      expect(shows()).toEqual(['B', 2, 'idle']);
-    }
-  });
-
-  it('what another page wrote goes also after a run that this one did not see', async () => {
-    await run();
-    writes.start('r1');
-    server.end('succeeded', { outputs: [show('A')] });
-    await settle(20_000);
-    expect(shows()).toEqual(['A', 1, 'idle']);
-    // It began and ended between two looks at the queue.
-    const [first] = server.ended;
-    server.ended.push({
-      ...first,
-      request_id: 'r2',
-      seq: first.seq + 1,
-      started: first.started! + 1000,
-      ended: first.ended! + 1000,
-      execution_count: 2,
-      outputs: [show('B')]
+    server.end('succeeded', {
+      outputs: [print('A')],
+      document_updated: false
     });
-    writes.run('r2', 2, show('A'), show('B'));
-    await settle(20_000);
-    expect(shows()).toEqual(['B', 2, 'idle']);
+    await settle(1000);
+    expect(note()).toMatch(/kept on the server/);
+    const { sharedModel } = panel.context.model;
+    const last = queue.lastDelivered('A')!;
+    expect(queue.isMissed(last)).toBe(true);
+    setLastRun(sharedModel, 'A', 'r1');
+    await settle(100);
+    expect(note()).toBe('');
+    expect(queue.isMissed(last)).toBe(false);
   });
 
-  it('what another page wrote goes from a cell that this one left empty', async () => {
-    await run();
-    writes.start('r1');
-    writes.outputs(show('A'));
-    writes.end(1);
-    server.end('succeeded', { outputs: [show('A')] });
-    await settle(20_000);
-    await run();
-    // The document does not bring this run, which prints nothing.
-    server.latest.set('A', 'r2');
-    server.end('succeeded', { outputs: [], execution_count: 2 });
-    await settle(60_000);
-    expect(shows()).toEqual(['', 2, 'idle']);
-    // That it is empty is not news, whatever else changes.
-    shared.setMetadata('note', 1);
-    await settle(10_000);
-    writes.outputs(show('A'));
-    await settle(10_000);
-    expect(shows()).toEqual(['', 2, 'idle']);
-  });
-
-  it('a page that takes out what is there twice clears nothing', async () => {
-    await run();
-    writes.start('r1');
-    server.end('succeeded', { outputs: [show('1'), show('2')] });
-    await settle(3000);
-    const twice = [show('1'), show('2'), show('1'), show('2')];
-    writes.outputs(...twice);
-    await settle(500);
-    writes.outputs(show('1'), show('2'));
-    await settle(20_000);
-    // That page wrote once more, and this one is the last to see it.
-    writes.outputs(...twice);
-    await settle(20_000);
-    expect(shows()).toEqual(['1|2', 1, 'idle']);
-    // Nothing is left of what a user clears.
-    writes.outputs();
-    await settle(20_000);
-    expect(shows()[0]).toBe('');
-  });
-
-  it('a display that another cell updates while the page is away is up to date', async () => {
-    await run();
-    writes.start('r1');
-    writes.end(1);
-    server.end('succeeded', { outputs: [show('old')] });
-    await settle(20_000);
-    expect(shows()[0]).toBe('old');
-    let asked = 0;
-    server.intercept = ({ path }) => {
-      asked += RESULT.test(path) ? 1 : 0;
-      return undefined;
+  describe('tells where the outputs are', () => {
+    const shown = async (...waits: number[]): Promise<string[]> => {
+      const notes: string[] = [];
+      for (const wait of waits) {
+        await settle(wait);
+        notes.push(note());
+      }
+      return notes;
     };
-    await settle(60_000);
-    expect(asked).toBe(0);
-    // The document does not have it yet: there is nothing to update.
-    server.intercept = () => 'lost';
-    queue.refresh();
-    await settle(10_000);
-    server.ended[0].outputs = [show('updated')];
-    server.intercept = null;
-    await settle(60_000);
-    expect(shows()).toEqual(['updated', 1, 'idle']);
+
+    it('on the server, when it could not write them', async () => {
+      await run();
+      server.end('succeeded', {
+        outputs: [print('A')],
+        document_updated: false
+      });
+      const notes = await shown(2000, 15_000);
+      expect(notes).toEqual([notes[0], notes[0]]);
+      expect(notes[0]).toMatch(/kept on the server, not in this.*Show$/);
+    });
+
+    it('nowhere, when they are not kept any more', async () => {
+      await run();
+      server.end('succeeded', { outputs: [print('A')] });
+      await settle(2000);
+      server.forget('r1');
+      const notes = await shown(15_000);
+      expect(notes[0]).toMatch(/did not come.*does not keep them any more\.$/);
+    });
+
+    it('it is not known, when the server does not say', async () => {
+      await run();
+      server.end('succeeded', {
+        outputs: [print('A')],
+        document_updated: null
+      });
+      const [text] = await shown(15_000);
+      expect(text).toMatch(/did not come to this page.*Show$/);
+      expect(text).not.toMatch(/Reload/);
+    });
   });
 
-  it('what this page wrote stays cleared, whoever clears it, and how soon', async () => {
+  it('looks for a run although the queue still tells that it runs', async () => {
     await run();
     writes.start('r1');
     server.end('succeeded', { outputs: [print('A')] });
-    for (let i = 0; i < 200 && shows()[0] === ''; i++) {
-      await settle(100);
-    }
-    expect(shows()[0]).toBe('A');
-    // Another page does, before this one looks again.
-    shared.transact(() => {
-      shared.setOutputs([]);
-      shared.execution_count = null;
-    });
-    await settle(60_000);
-    expect(shows()[0]).toBe('');
-  });
-
-  it('an answer about an older run does not replace a newer one', async () => {
-    await run();
-    writes.start('r1');
-    says([print('A'), print(' more')]);
-    // The queue is not read any more: for the page, the older one still runs.
+    // The queue cannot be had for long, and the results can.
     server.intercept = ({ path }) =>
       path.endsWith('/queue') ? 'lost' : undefined;
-    writes.start('r2');
-    writes.outputs(print('B'));
-    await settle(8000);
-    expect(shows()).toEqual(['B', null, 'running']);
-  });
-
-  it('what two pages wrote at the same time is there once in the end', async () => {
-    await run();
-    writes.start('r1');
-    server.end('succeeded', { outputs: [show('1'), show('2')] });
-    await settle(3000);
-    expect(shows()).toEqual(['1|2', 1, 'idle']);
-    writes.outputs(show('1'), show('2'), show('1'), show('2'));
-    await settle(5000);
-    expect(shows()).toEqual(['1|2', 1, 'idle']);
-    // It does not look for ever: what comes later is of someone else.
-    await settle(10_000);
-    writes.outputs(show('3'));
-    await settle(10_000);
-    expect(shows()[0]).toBe('3');
-  });
-
-  it('what another page wrote late of an older run does not stay', async () => {
-    await run();
-    writes.start('r1');
-    server.end('succeeded', { outputs: [show('A')], execution_count: 1 });
-    await settle(5000);
-    await run();
-    writes.start('r2');
-    await settle(500);
-    shared.setOutputs([show('A')]);
-    shared.execution_count = 1;
-    server.end('succeeded', { outputs: [show('B')], execution_count: 2 });
-    await settle(5000);
-    expect(shows()).toEqual(['B', 2, 'idle']);
-  });
-
-  it('is not concerned by a copy of the notebook that is cleared', async () => {
-    await run();
-    writes.start('r1');
-    says([print('1')]);
-    await settle(1000);
-    const copy = createCell('A');
-    clearOutputs(fakePanel(panel.context.model, [copy]), copy);
-    await settle(5000);
-    expect(shows()[0]).toBe('1');
-    server.end('succeeded', { outputs: [print('1'), print('2')] });
-    await settle(5000);
-    expect(shows()).toEqual(['12', 1, 'idle']);
-  });
-
-  it.each(['this page', 'another page'])(
-    'what is cleared on %s stays so, whatever the server had told',
-    async where => {
-      await run();
-      writes.start('r1');
-      writes.outputs(print('1'));
-      says([print('1')]);
-      await settle(3000);
-      // The document is ahead of what the page asked.
-      const go = hold(/kernels\/.*\/results/);
-      await settle(1500);
-      writes.outputs(print('12'));
-      if (where === 'this page') {
-        userClears();
-      } else {
-        cell.model.clearExecution();
-      }
-      says([print('1'), print('2')]);
-      go();
-      await settle(1500);
-      says([print('1'), print('2'), print('3')]);
-      writes.outputs(print('3'));
-      await settle(8000);
-      expect(shows()[0]).toBe('3');
-      server.end('succeeded', {
-        outputs: [print('1'), print('2'), print('3')]
-      });
-      await settle(8000);
-      expect(shows()[0]).toBe('3');
-    }
-  );
-
-  it('what is cleared between the end and its news stays so', async () => {
-    await run();
-    writes.start('r1');
-    writes.outputs(print('1'));
-    says([print('1')]);
-    await settle(3000);
-    server.intercept = ({ path }) =>
-      path.endsWith('/queue') ? 'lost' : undefined;
-    server.end('succeeded', { outputs: [print('1')] });
-    writes.end(1);
-    cell.model.clearExecution();
-    server.intercept = null;
-    await settle(40_000);
-    expect(shows().slice(0, 2)).toEqual(['', null]);
-  });
-
-  it('what the code clears is no reason to give up', async () => {
-    await run();
-    writes.start('r1');
-    for (let i = 1; i < 4; i++) {
-      writes.outputs(print('same'));
-      says([print('same')], { emptied: i - 1 });
-      await settle(1500);
-      writes.outputs();
-      says([], { emptied: i });
-    }
-    // Then the document brings nothing more.
-    says([print('last')], { emptied: 3 });
-    await settle(8000);
-    expect(shows()[0]).toBe('last');
-  });
-
-  it.each(['runs', 'is over'])(
-    'what is cleared on another page as the next output comes stays so, while it %s',
-    async when => {
-      await run();
-      writes.start('r1');
-      writes.outputs(show('1'), show('2'));
-      says([show('1'), show('2')]);
-      await settle(1500);
-      if (when === 'is over') {
-        writes.outputs(show('1'), show('2'), show('3'));
-        writes.end(1);
-      }
-      // Never empty here: what the server adds at the same time is left.
-      writes.outputs(show('3'));
-      server.end('succeeded', { outputs: [show('1'), show('2'), show('3')] });
-      await settle(20_000);
-      expect(shows()[0]).toBe('3');
-    }
-  );
-
-  it('what a user clears is not what the code did, which cleared nothing', async () => {
-    await run();
-    writes.start('r1');
-    says([], { clears: 1, emptied: 0 });
-    await settle(1500);
-    writes.outputs(print('A'));
-    says([print('A')], { clears: 1, emptied: 0 });
-    // On another page, while this one follows the run.
-    shared.setOutputs([]);
-    await settle(8000);
-    server.end('succeeded', { outputs: [print('A')], clears: 1, emptied: 0 });
+    await queue.review();
     await settle(20_000);
-    expect(shows()[0]).toBe('');
+    expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+    server.intercept = null;
+    await settle(45_000);
+    expect(note()).toMatch(/did not come to this page/);
+  });
+
+  describe('of a run that another page asked for', () => {
+    const elsewhere = (): void => {
+      server.add([{ cell_id: 'A', code: 'code A' }]);
+      server.end('succeeded', { outputs: [print('A')] });
+    };
+
+    it('says that it did not come, whatever the clock of the server does', async () => {
+      server.setClockBack(3600);
+      elsewhere();
+      await settle(25_000);
+      expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+      expect(note()).toMatch(/did not come to this page/);
+    });
+
+    it.each([false, null])(
+      'says nothing when the server does not have it either (%s)',
+      async has => {
+        server.inDocument = () => has;
+        elsewhere();
+        await settle(40_000);
+        expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+        expect(note()).toBe('');
+      }
+    );
+
+    it('says it once the server can be asked', async () => {
+      elsewhere();
+      await settle(1000);
+      await queue.review();
+      server.intercept = ({ path }) =>
+        path.endsWith('/results') ? 'lost' : undefined;
+      await settle(20_000);
+      expect(note()).toBe('');
+      server.intercept = null;
+      await settle(15_000);
+      expect(note()).toMatch(/did not come to this page/);
+    });
+
+    it.each([
+      ['once the server knows that it has it', null],
+      ['once the document of the server has it', false]
+    ])('says it %s', async (_, has) => {
+      server.inDocument = () => has;
+      elsewhere();
+      await settle(22_000);
+      expect(note()).toBe('');
+      server.inDocument = () => true;
+      await queue.review();
+      await settle(30_000);
+      expect(queue.isInDocument(queue.lastDelivered('A')!)).toBe(true);
+      expect(note()).toMatch(/did not come to this page/);
+
+      // Reloading the page does not help any more.
+      server.inDocument = () => false;
+      await queue.review();
+      await settle(100);
+      expect(note()).toBe('');
+      expect(queue.isMissed(queue.lastDelivered('A')!)).toBe(false);
+      server.inDocument = () => true;
+      await queue.review();
+      await settle(15_000);
+      expect(note()).toMatch(/did not come to this page/);
+    });
+
+    it.each([
+      ['has it no more', false, false, ''],
+      ['is not open any more', null, false, ''],
+      ['cannot be read', null, true, 'did not come to this page']
+    ])(
+      'follows when the document of the server %s',
+      async (_, has, isUnread, expected) => {
+        elsewhere();
+        await settle(25_000);
+        expect(note()).toMatch(/did not come to this page/);
+        server.inDocument = () => has;
+        server.isUnread = isUnread;
+        await queue.review();
+        await settle(100);
+        expect(note() === '').toBe(expected === '');
+        expect(note()).toContain(expected);
+        await settle(22_000);
+        expect(note()).toContain(expected);
+        expect(queue.isMissed(queue.lastDelivered('A')!)).toBe(expected !== '');
+        // It may be opened again.
+        server.inDocument = () => true;
+        server.isUnread = false;
+        await queue.review();
+        await settle(15_000);
+        expect(note()).toMatch(/did not come to this page/);
+      }
+    );
+
+    it('asks again when the server could not read its document', async () => {
+      server.isUnread = true;
+      elsewhere();
+      await settle(40_000);
+      expect(note()).toBe('');
+      server.isUnread = false;
+      await settle(30_000);
+      expect(note()).toMatch(/did not come to this page/);
+    });
+
+    it('does not ask all the time when nobody can tell', async () => {
+      server.inDocument = () => null;
+      elsewhere();
+      await settle(40_000);
+      server.calls = [];
+      await settle(120_000);
+      const asked = server.calls.filter(({ path }) => /results$/.test(path));
+      expect(asked).toEqual([]);
+    });
+
+    it('says nothing of one before the page was opened, however late it hears of it', async () => {
+      panel.disposed.emit(undefined);
+      queue.dispose();
+      elsewhere();
+      server.inDocument = () => false;
+      await settle(2000);
+      const go = hold(/results$/);
+      await open(true);
+      await settle(9000);
+      go();
+      await settle(30_000);
+      expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+      expect(note()).toBe('');
+    });
+  });
+
+  it('hears of a run that began and ended between two looks at the queue', async () => {
+    await settle(5000);
+    const [{ request_id }] = server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', { outputs: [print('A')] });
+    await settle(25_000);
+    expect(note()).toMatch(/did not come to this page/);
+    brings(request_id, 1, print('A'));
+    await settle(100);
+    expect(note()).toBe('');
+  });
+
+  it('does not copy the outputs each time that one is added', async () => {
+    await run();
+    writes.start('r1');
+    const copies = jest.spyOn(shared, 'getOutputs');
+    for (let i = 0; i < 100; i++) {
+      shared.updateOutputs(i, i, [
+        {
+          output_type: 'display_data',
+          data: { 'text/plain': `${i}` },
+          metadata: {}
+        }
+      ]);
+    }
+    await settle(2000);
+    expect(copies).not.toHaveBeenCalled();
+    copies.mockRestore();
+    expect(shared.getOutputs()).toHaveLength(100);
   });
 });
 
 describe('a notebook that is not shared', () => {
   beforeEach(() => open(false));
+
+  it('compares the run of another page, whatever the clock of the server does', async () => {
+    panel.disposed.emit(undefined);
+    queue.dispose();
+    await open(false, { outputs: [print('old')], count: 1 });
+    server.setClockBack(3600);
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', { outputs: [print('new')] });
+    await settle(25_000);
+    expect(shows()[0]).toBe('old');
+    expect(note()).toMatch(/kept on the server/);
+  });
 
   it('what the code clears and prints again is new', async () => {
     await run();
@@ -778,6 +815,216 @@ describe('a notebook that is not shared', () => {
     expect(shows()).toEqual(['2', 1, 'idle']);
   });
 
+  it('offers the outputs that were cleared while the result came', async () => {
+    await run();
+    const go = hold(RESULT);
+    server.end('succeeded', {
+      outputs: [print('A')],
+      document_updated: false
+    });
+    await settle(1000);
+    userClears();
+    go();
+    await settle(2000);
+    expect(shows()).toEqual(['', null, 'idle']);
+    expect(note()).toMatch(/kept on the server.*Show$/);
+  });
+
+  it('does not offer a run that it wrote after it found it', async () => {
+    const [{ request_id }] = server.add([{ cell_id: 'A', code: 'code A' }]);
+    queue.refresh();
+    await settle(500);
+    says([print('A')]);
+    await settle(1000);
+    server.end('succeeded', {
+      outputs: [print('A')],
+      document_updated: false
+    });
+    // The page finds it among the last results, looks at them again, and hears
+    // only then that it ended.
+    const lists: (() => void)[] = [];
+    const ends: (() => void)[] = [];
+    server.intercept = async (call: any, next) => {
+      const reply = next();
+      if (call.path.endsWith('/results')) {
+        const held = call.query.length === 0 ? lists : ends;
+        await new Promise<void>(resolve => held.push(resolve));
+      }
+      return reply;
+    };
+    const go = (held: (() => void)[]): void => held.splice(0).forEach(f => f());
+    queue.refresh();
+    await settle(100);
+    expect(ends).toHaveLength(1);
+    void queue.review();
+    await settle(100);
+    go(lists);
+    await settle(100);
+    expect(lists).toHaveLength(1);
+    go(ends);
+    await settle(500);
+    expect(shows()).toEqual(['A', 1, 'idle']);
+    userClears();
+    server.intercept = null;
+    go(lists);
+    await settle(20_000);
+    expect(queue.lastDelivered('A')?.request_id).toBe(request_id);
+    expect(shows()).toEqual(['', null, 'idle']);
+    expect(note()).toBe('');
+  });
+
+  it('a cell does not run any more when a later run of it is known', async () => {
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    queue.refresh();
+    await settle(500);
+    says([print('A')]);
+    await settle(1000);
+    expect(shows()[2]).toBe('running');
+    // It ended, and another came and went, before the queue is looked at.
+    const ended = { document_updated: false, outputs: [print('A')] };
+    server.end('succeeded', ended);
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', { ...ended, execution_count: 2 });
+    await queue.review();
+    await settle(20_000);
+    expect(shows()[2]).toBe('idle');
+    expect(note()).toBe(KEPT);
+  });
+
+  it('offers a run of another page that has the number of the one it shows', async () => {
+    await run();
+    server.end('succeeded', {
+      outputs: [print('old')],
+      document_updated: false
+    });
+    await settle(5000);
+    expect(shows()).toEqual(['old', 1, 'idle']);
+    expect(note()).toBe('');
+    server.restart();
+    await settle(15_000);
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', {
+      outputs: [print('new')],
+      document_updated: false
+    });
+    await settle(35_000);
+    const last = queue.lastDelivered('A')!;
+    expect(last.request_id).toBe('r2');
+    expect(shows()).toEqual(['old', 1, 'idle']);
+    expect(note()).toBe(KEPT);
+    // The panel lists it too.
+    expect(queue.isMissed(last)).toBe(true);
+    // The user puts it in the cell.
+    shared.setOutputs([print('new')]);
+    await settle(2000);
+    expect(note()).toBe('');
+    expect(queue.isMissed(last)).toBe(false);
+  });
+
+  it('says nothing of a lost run whose outputs it wrote', async () => {
+    await run();
+    server.end('lost', {
+      outputs: [print('part')],
+      execution_count: null,
+      document_updated: false
+    });
+    await settle(2000);
+    expect(shows()).toEqual(['part', null, 'idle']);
+    expect(note()).not.toMatch(/kept on the server/);
+  });
+
+  it('says when its result is not kept, or cannot be read', async () => {
+    let status = 410;
+    server.intercept = ({ path }) =>
+      RESULT.test(path)
+        ? { status, body: { reason: 'any', message: '' } }
+        : undefined;
+    await run();
+    server.end('succeeded', { outputs: [print('A')] });
+    await settle(1000);
+    // Nothing to show.
+    expect(note()).toMatch(/does not keep them any more\.$/);
+
+    status = 503;
+    await run();
+    server.end('succeeded', { outputs: [print('B')], execution_count: 2 });
+    await settle(1000);
+    expect(note()).toBe('');
+    await settle(300_000);
+    expect(note()).toMatch(/kept on the server.*Show$/);
+    expect(shows()).toEqual(['', null, 'idle']);
+  });
+
+  it('a queue of before a restart does not clear what ran since', async () => {
+    await run();
+    // The page asks twice. The server answers the second one first, and that
+    // answer comes last; it does not hear that another page restarts the kernel.
+    const held: (() => void)[] = [];
+    server.intercept = async ({ path }, next) => {
+      if (!path.endsWith('/queue') || held.length === 2) {
+        return next();
+      }
+      const isFirst = held.length === 0;
+      const reply = isFirst ? null : next();
+      await new Promise<void>(resolve => held.push(resolve));
+      return reply ?? next();
+    };
+    const first = queue['_read']();
+    const second = queue['_read']();
+    await settle(0);
+    expect(held).toHaveLength(2);
+    server.restart();
+    held[0]();
+    await first;
+    await run();
+    server.end('succeeded', { outputs: [print('new')] });
+    await settle(2000);
+    expect(shows()).toEqual(['new', 1, 'idle']);
+    const seen: string[] = [];
+    shared.changed.connect(() => seen.push(shows().join()));
+    held[1]();
+    expect((await second).generation).toBe('g2');
+    await settle(5000);
+    expect(queue.queue!.generation).toBe('g2');
+    expect(seen).toEqual([]);
+  });
+
+  it('an old answer that comes last changes nothing in the cells', async () => {
+    await run();
+    await settle(1000);
+    const polls = jest.spyOn(queue as any, '_poll').mockResolvedValue(null);
+    await settle(1000);
+    // As above, and nothing else asks for the queue meanwhile.
+    const held: (() => void)[] = [];
+    server.intercept = async ({ path }, next) => {
+      if (!path.endsWith('/queue')) {
+        return next();
+      }
+      const reply = held.length === 0 ? null : next();
+      await new Promise<void>(resolve => held.push(resolve));
+      return reply ?? next();
+    };
+    const first = queue['_read']();
+    const second = queue['_read']();
+    await settle(0);
+    server.restart();
+    held[0]();
+    expect((await first).generation).toBe('g2');
+    await settle(1000);
+    writes.run('r2', 1, print('new'));
+    shared.executionState = 'idle';
+    const changed = jest.fn();
+    shared.changed.connect(changed);
+    server.intercept = null;
+    held[1]();
+    await second;
+    await settle(5000);
+    expect(changed).not.toHaveBeenCalled();
+    expect(shows()).toEqual(['new', 1, 'idle']);
+    expect(queue.queue!.generation).toBe('g2');
+    polls.mockRestore();
+  });
+
   it('a view that is closed does not follow the cells any more', async () => {
     const looks = jest.spyOn(view as any, '_look');
     const updates = jest.spyOn(view as any, '_update');
@@ -823,5 +1070,101 @@ describe('a notebook that is not shared', () => {
     expect((view as any)._outputs.size).toBe(0);
     // Nothing runs.
     expect(shows()).toEqual(['big', null, 'idle']);
+  });
+});
+
+describe('when it is opened', () => {
+  /** End what runs as the page looks at the last results, or before. */
+  const endAt = (which: RegExp, extra: object, isAfter: boolean): void => {
+    let isDone = false;
+    server.intercept = ({ path }, next) => {
+      const isIt = !isDone && which.test(path);
+      const reply = isIt && isAfter ? next() : undefined;
+      if (isIt) {
+        isDone = true;
+        if (server.active.length === 0) {
+          server.add([{ cell_id: 'A', code: 'code A' }]);
+        }
+        server.end('succeeded', extra);
+      }
+      return reply ?? next();
+    };
+  };
+
+  it.each([
+    ['ran at the first look', true],
+    ['came after the first look', false]
+  ])(
+    'a shared notebook says when a run did not come that %s',
+    async (_, isListed) => {
+      if (isListed) {
+        server.add([{ cell_id: 'A', code: 'code A' }]);
+      }
+      endAt(/queue$/, { outputs: [print('A')] }, true);
+      await open(true);
+      await settle(35_000);
+      expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+      expect(note()).toMatch(/did not come to this page. Reload.*Show$/);
+      writes.start('r1');
+      writes.outputs(print('A'));
+      writes.end('r1', 1);
+      await settle(100);
+      expect(note()).toBe('');
+    }
+  );
+
+  it.each([
+    ['told of another kernel', false],
+    ['was lost', true]
+  ])(
+    'a shared notebook says when a run did not come that ended after a restart (the first look %s)',
+    async (_, isLost) => {
+      let isDone = false;
+      server.intercept = ({ path }, next) => {
+        const reply = path.endsWith('/queue') && !isDone ? next() : undefined;
+        if (reply) {
+          // Before the page looks at the results for the first time.
+          isDone = true;
+          server.restart();
+          server.add([{ cell_id: 'A', code: 'code A' }]);
+          server.end('succeeded', { outputs: [print('A')] });
+        }
+        return isLost && reply ? 'lost' : reply;
+      };
+      await open(true);
+      await settle(45_000);
+      expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+      expect(note()).toMatch(/did not come to this page. Reload.*Show$/);
+      writes.run('r1', 1, print('A'));
+      await settle(100);
+      expect(note()).toBe('');
+    }
+  );
+
+  it('a shared notebook says nothing of what was cleared before', async () => {
+    // Its room was made again from the file, which does not tell of the runs.
+    server.inDocument = () => false;
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', { outputs: [print('A')] });
+    await settle(5000);
+    await open(true);
+    await settle(35_000);
+    expect(queue.lastDelivered('A')?.request_id).toBe('r1');
+    expect(note()).toBe('');
+  });
+
+  it.each([
+    ['nothing when it has the outputs', 'new', ''],
+    ['that they are kept when it has others', 'before', KEPT]
+  ])('one that is not shared says %s', async (_, text, expected) => {
+    server.add([{ cell_id: 'A', code: 'code A' }]);
+    server.end('succeeded', {
+      outputs: [print('new')],
+      document_updated: false
+    });
+    await open(false, { outputs: [print(text)], count: 1 });
+    await settle(5000);
+    expect(shows()).toEqual([text, 1, 'idle']);
+    expect(note()).toBe(expected);
   });
 });

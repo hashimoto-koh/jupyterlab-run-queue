@@ -192,13 +192,23 @@ class Client:
     def release(self, name="go"):
         self.root.joinpath(name).touch()
 
+    def cells(self):
+        """The cells in the notebook file; None while it is written.
+
+        Jupyter writes it in place, and needs the event loop to finish: wait
+        with `until`.
+        """
+        try:
+            return json.loads(self.root.joinpath(self.path).read_text())["cells"]
+        except ValueError:
+            return None
+
     def saved(self, cell_id):
         """A cell as the notebook file has it: its outputs' text and its number."""
-        try:
-            notebook = json.loads(self.root.joinpath(self.path).read_text())
-        except ValueError:
-            return None  # Being written.
-        cell = next(c for c in notebook["cells"] if c["id"] == cell_id)
+        cells = self.cells()
+        if cells is None:
+            return None
+        cell = next(c for c in cells if c["id"] == cell_id)
         text = "".join("".join(o.get("text", o.get("ename", ""))) for o in cell["outputs"])
         return text, cell["execution_count"]
 
@@ -237,7 +247,11 @@ def open_client(raw_fetch, jp_root_dir, jp_serverapp):
         body = {"path": path, "name": path, "type": "notebook", "kernel": kernel}
         response = await raw_fetch("api", "sessions", method="POST", body=json.dumps(body))
         kernel_id = json.loads(response.body)["kernel"]["id"]
-        document_id = jp_serverapp.web_app.settings["file_id_manager"].index(path)
+        settings = jp_serverapp.web_app.settings
+        service = settings["run_queue_loro_service"]
+        document_id = (
+            service.find_room_id(path) if service else settings["file_id_manager"].index(path)
+        )
         return Client(raw_fetch, jp_root_dir, kernel_id, document_id, path)
 
     return _

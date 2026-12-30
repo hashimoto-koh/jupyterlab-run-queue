@@ -20,7 +20,6 @@ import {
   INotebookTracker,
   NotebookPanel
 } from '@jupyterlab/notebook';
-import { ISettingRegistry } from '@jupyterlab/settingregistry';
 import { IStatusBar } from '@jupyterlab/statusbar';
 import {
   conflictingPlugins,
@@ -37,11 +36,6 @@ import { correctCellChanges } from './outputChanges';
 import { canStop, IFollowed, RunQueuePanel, selectedWaiting } from './panel';
 import { QueueEdits } from './queueEdits';
 import { QueueNotifier, QueueStatus, tellChange } from './queueStatus';
-import {
-  OUTPUT_RECOVERY_SETTING,
-  PLUGIN_ID,
-  setOutputRecoveryEnabled
-} from './settings';
 
 const CommandIds = {
   show: 'run-queue:show',
@@ -89,39 +83,13 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
       'Runs the notebook cells through a queue on the server, that goes on without a page.',
     autoStart: true,
     provides: INotebookCellExecutor,
-    optional: [ISettingRegistry],
-    activate: (
-      app: JupyterFrontEnd,
-      settingRegistry: ISettingRegistry | null
-    ): INotebookCellExecutor => {
+    activate: (app: JupyterFrontEnd): INotebookCellExecutor => {
       const executor = new NotebookCellServerExecutor({
         serverSettings: app.serviceManager.serverSettings,
         // A frozen cell runs in a JupyterLab that cannot thaw it.
         honorsFrozen: () => app.hasPlugin('jupyterlab_freeze:plugin')
       });
       app.commands.commandExecuted.connect(() => executor.endGesture());
-      // Whether the outputs are recovered over HTTP, now and whenever the
-      // user changes their mind; the streaming path alone is the default.
-      void settingRegistry
-        ?.load(PLUGIN_ID)
-        .then(settings => {
-          const read = (current: ISettingRegistry.ISettings) => {
-            setOutputRecoveryEnabled(
-              current.get(OUTPUT_RECOVERY_SETTING).composite === true
-            );
-          };
-          read(settings);
-          settings.changed.connect(read);
-        })
-        .catch(reason => {
-          // Without the schema the recovery cannot be asked for, which is
-          // worth saying out loud: the outputs then only reach the notebook
-          // through the shared document.
-          console.warn(
-            `[jupyterlab-run-queue] Failed to load the settings of ${PLUGIN_ID}; the output recovery stays off.`,
-            reason
-          );
-        });
       console.log('JupyterLab extension jupyterlab-run-queue is activated!');
       return executor;
     }

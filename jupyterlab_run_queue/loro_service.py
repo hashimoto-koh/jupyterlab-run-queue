@@ -20,8 +20,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from jupyter_core.utils import ensure_async
+from loro_sync._loro import LoroError, loro_call
 from loro_sync.kinds.notebook import NotebookHandler
-from loro_sync.protocol import ACCESS_UPDATE, ACCESS_VIEW, KIND_NOTEBOOK
+from loro_sync.protocol import (
+    ACCESS_UPDATE,
+    ACCESS_VIEW,
+    KIND_NOTEBOOK,
+    SYNC_REQUEST,
+    encode_error,
+    is_empty_version,
+)
 from loro_sync.rooms import (
     AdmissionRequest,
     Connection,
@@ -38,6 +46,12 @@ from nbmodel import (
 )
 
 from jupyterlab_run_queue.actions import EXECUTION_METADATA
+from jupyterlab_run_queue.file_ids import (
+    FileIds,
+    IndexUnavailableError,
+    index_notebook,
+    notebook_path,
+)
 from jupyterlab_run_queue.log import get_logger
 from jupyterlab_run_queue.loro_history import HistoryFiles, RoomHistory, release_memory
 from jupyterlab_run_queue.loro_store import (
@@ -46,17 +60,26 @@ from jupyterlab_run_queue.loro_store import (
     merge_notebook,
     normalize_notebook,
 )
-from jupyterlab_run_queue.resolver import BACKEND_LORO, CellHandle
-from loro import LoroList, LoroMap, LoroText
+from jupyterlab_run_queue.resolver import BACKEND_LORO, CellHandle, last_run_key
+from loro import ID, LoroList, LoroMap, LoroText, VersionVector
 
 #: Origin of the commits the server makes for an execution.
 SERVER_ORIGIN = "jupyterlab-run-queue"
+
+#: Seconds between two looks at the file of a notebook that was just saved.
+SAVE_CHECK = 1.0
 
 #: A notebook that could not be saved is tried again after this many save delays.
 SAVE_AGAIN = 5
 
 #: Key of the room's `state` map holding the room id.
 STATE_DOCUMENT_ID = "document_id"
+
+#: The peer that last rebuilt the room from disk. Kept in Loro, never in ipynb.
+STATE_FILE_BASE = "run_queue_file_base"
+RELOAD_REBUILT = (
+    "The room was rebuilt from disk. Copy any unsaved edits before reloading this page."
+)
 
 # A room id made from a path starts with this; a file id never does.
 _PATH_ID_PREFIX = "p-"
@@ -256,6 +279,12 @@ class LoroCellHandle:
         self._data.insert("execution_state", state)
         self._writer.touch()
 
+    def set_last_run(self, request_id: str) -> None:
+        if self._gone():
+            return
+        self._writer.model.set_state(last_run_key(self.cell_id), request_id)
+        self._writer.touch()
+
     def set_metadata(self, key: str, value: t.Any) -> None:
         if self._gone():
             return
@@ -294,9 +323,19 @@ class NotebookRoomServer(RoomServer):
         self.on_evicted: t.Callable[[str], None] | None = None
         #: Cuts the history of the rooms; None keeps it all.
         self.history: RoomHistory | None = None
+        self._stopping = False
 
     async def open_room(self, kind: str, room_id: str) -> Room:
-        room = await super().open_room(kind, room_id)
+        # A cold reconnect or an execution can race an index writer. Share
+        # the ordinary open path and yield between attempts.
+        for attempt in range(21):
+            try:
+                room = await super().open_room(kind, room_id)
+                break
+            except IndexUnavailableError:
+                if attempt == 20:
+                    raise
+                await asyncio.sleep(0.2)
         writer = self.writers.get(room.key)
         if writer is None or writer.room is not room:
             self._adopt(room)
@@ -305,10 +344,15 @@ class NotebookRoomServer(RoomServer):
     def _adopt(self, room: Room) -> RoomWriter:
         """Prepare a room that was just loaded."""
         writer = self.writers[room.key] = RoomWriter(room, self.output_flush_interval)
-        if writer.model.get_state(STATE_DOCUMENT_ID) != room.id:
+        store = self.store
+        state = store.states.get(room.id) if isinstance(store, ContentsRoomStore) else None
+        if (state and state.rebuilt) or writer.model.get_state(STATE_DOCUMENT_ID) != room.id:
             # About the room, not the notebook: the file is not written for it.
             canonical_dirty = room.canonical_dirty
             writer.model.set_state(STATE_DOCUMENT_ID, room.id)
+            if state and state.rebuilt:
+                writer.model.set_state(STATE_FILE_BASE, str(room.doc.peer_id))
+                state.rebuilt = False
             writer.flush()
             room.canonical_dirty = canonical_dirty
         if self.on_open is not None:
@@ -326,14 +370,41 @@ class NotebookRoomServer(RoomServer):
         if writer is not None and writer.room is room and not room.closed:
             # What was written since the last turn of the event loop is saved too.
             writer.flush()
+        store = self.store
         try:
             await super().flush_room(room, canonical=canonical)
         except Exception:
             self._save_again(room)
+            if isinstance(store, ContentsRoomStore):
+                state = store.states.get(room.id)
+                if state and state.failed_saves >= 2:
+                    # One warning per connected page until a write succeeds.
+                    state.warned.intersection_update(room.connections)
+                    for connection in room.connections.values():
+                        if connection.synced and connection.id not in state.warned:
+                            connection.send(encode_error("notebook_save_failed"))
+                            state.warned.add(connection.id)
             raise
-        if self.history is not None and not room.closed and await self.history.cut(room):
-            # What was saved is the long one.
-            await super().flush_room(room, canonical=False)
+        if isinstance(store, ContentsRoomStore) and room.id in store.pending_snapshots:
+            # Another flush can already be waiting on this lock. A snapshot
+            # alone cannot certify a save until its stamp has succeeded too.
+            async with room._flush_lock:
+                if not room.canonical_dirty and not room.dirty:
+                    await store.retry_stamp(room.id)
+                if room.id in store.pending_snapshots:
+                    self._save_again(room)
+            return
+        if self.history is not None and not room.closed:
+            try:
+                cut = await self.history.cut(room)
+            except OSError:
+                get_logger().warning("Cannot archive room history. Keeping the full room.")
+                return
+            if cut:
+                # What was saved is the long one.
+                await super().flush_room(room, canonical=False)
+                if isinstance(store, ContentsRoomStore) and room.id in store.pending_snapshots:
+                    self._save_again(room)
 
     async def _autosave(self, room: Room) -> None:
         await super()._autosave(room)
@@ -352,12 +423,84 @@ class NotebookRoomServer(RoomServer):
                 SAVE_AGAIN * self.autosave_delay, room._autosave_due
             )
 
+    def _needs_reload(self, room: Room, payload: bytes) -> bool:
+        """Reject unknown edits from before the last reconstruction.
+
+        The file may already contain these changes under new operation IDs.
+        A page that is only behind can still catch up in the usual way.
+        """
+        if is_empty_version(payload):
+            return False
+        base = self.writer(room).model.get_state(STATE_FILE_BASE)
+        if not base:
+            return False
+        try:
+            version = loro_call(VersionVector.decode, payload)
+            marker = ID(int(base), 0)
+        except (LoroError, TypeError, ValueError, OverflowError):
+            return True
+        return not version.includes_id(marker) and not room.doc.oplog_vv.includes_vv(version)
+
     def receive(self, connection: Connection, frame: bytes) -> None:
+        if connection.closed:
+            return
+        if (
+            isinstance(frame, bytes)
+            and frame
+            and frame[0] == SYNC_REQUEST
+            and self._needs_reload(connection.room, frame[1:])
+        ):
+            # End synchronously so the very next frame cannot replay an edit.
+            connection.room._detach(connection)
+            connection._end(4003, RELOAD_REBUILT, drop_queued=True)
+            return
         if self.history is None or not self.history.receive(connection, frame):
             super().receive(connection, frame)
 
+    async def shutdown(self, **options: t.Any) -> None:
+        self._stopping = True
+        try:
+            await super().shutdown(**options)
+        finally:
+            self._stopping = False
+
     async def evict(self, kind: str, room_id: str, **options: t.Any) -> bool:
         key = (kind, room_id)
+        room = self.rooms.get(key)
+        if (
+            room is not None
+            and not self._stopping
+            and options.get("save", True)
+            and isinstance(self.store, ContentsRoomStore)
+        ):
+            # Check after the final write: it can be the first one that fails.
+            # Keep the only copy of the operation history until it is durable.
+            idle = not room.connections and not room.always_on
+            try:
+                await self.flush_room(room)
+            finally:
+                if (
+                    not room.closed
+                    and not room.connections
+                    and not room.always_on
+                    and room._evict_handle is None
+                ):
+                    room._evict_handle = room._loop.call_later(
+                        self.idle_timeout, self._evict_if_idle, room
+                    )
+            if room.closed:
+                return False
+            # Frames and output may have arrived during the write.
+            room._drain()
+            self.writer(room).flush()
+            if (
+                room.id in self.store.pending_snapshots
+                or room.dirty
+                or room.canonical_dirty
+                or (idle and (room.connections or room.always_on))
+            ):
+                return False
+            options["save"] = False
         writer = self.writers.get(key)
         if writer is not None:
             writer.close()
@@ -402,6 +545,16 @@ class LoroDocumentResolver:
     def __init__(self, service: LoroRoomService):
         self._service = service
 
+    async def last_runs(
+        self, document_id: str, cell_ids: t.Iterable[str]
+    ) -> dict[str, t.Any] | None:
+        server = self._service.server
+        room = server.get_room(KIND_NOTEBOOK, document_id)
+        if room is None:
+            return None
+        model = server.writer(room).model
+        return {cell_id: model.get_state(last_run_key(cell_id)) for cell_id in cell_ids}
+
     async def get_cell(
         self,
         cell_id: str,
@@ -422,7 +575,9 @@ class LoroDocumentResolver:
         for room_id in room_ids:
             try:
                 room = await server.pin(KIND_NOTEBOOK, room_id)
-            except (ValueError, KeyError, RoomLoadError, KindMismatch) as error:
+            except (
+                ValueError, KeyError, RoomLoadError, KindMismatch, IndexUnavailableError
+            ) as error:
                 get_logger().debug("Room %s cannot be opened: %s", room_id, error)
                 continue
             found = True
@@ -456,16 +611,16 @@ class LoroRoomService:
 
     Args:
         contents_manager: Jupyter Server's contents manager.
-        file_id_manager: returns the ``jupyter_server_fileid`` manager, None
-            when that extension is not there. With it a room id is the file
-            id, which follows the notebook when it is renamed; without it the
-            room id is made from the path.
+        file_id_manager: returns a file id manager that goes by the path,
+            None when that extension is not there. With it a room id is the
+            file id, which follows the notebook when it is renamed; without it
+            the room id is made from the path.
         snapshot_dir: the directory of the Loro snapshots.
         save_delay: seconds of quiet after a change before the notebook file
             is written.
         file_poll_interval: seconds between two checks of the files of the
             live rooms for changes made outside them; 0 only checks when
-            the room is saved.
+            the room is saved, and just after.
         output_flush_interval: the least time between two updates carrying
             kernel outputs; 0 sends one per turn of the event loop.
         idle_timeout: seconds a room nobody is connected to stays in memory.
@@ -497,6 +652,7 @@ class LoroRoomService:
         self.file_poll_interval = file_poll_interval
         self.store = ContentsRoomStore(contents_manager, self.path_of, snapshot_dir)
         self.store.merge_live = self._merge_live
+        self.store.resolve_load_path = self.require_path
         self.server = NotebookRoomServer(
             self.store,
             admit=self._admit,
@@ -532,10 +688,12 @@ class LoroRoomService:
     def room_id_for(self, path: str) -> tuple[str, str | None]:
         """The room id of a notebook path, and its file id when there is a
         file id service. The file is indexed if it was not."""
-        path = path.strip("/")
+        path = notebook_path(path)
+        if not path:
+            raise FileNotFoundError
         manager = self._file_id_manager()
         if manager is not None:
-            file_id = manager.index(path)
+            file_id = index_notebook(manager, path)
             if file_id is None:
                 msg = f"Notebook {path!r} does not exist"
                 raise FileNotFoundError(msg)
@@ -554,18 +712,51 @@ class LoroRoomService:
         """The room id of a notebook path, None when the file is not known."""
         try:
             return self.room_id_for(path)[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, IndexUnavailableError):
             return None
+
+    def require_path(self, room_id: str) -> str | None:
+        """A temporarily inaccessible index does not invalidate the room."""
+        manager = self._file_id_manager()
+        if isinstance(manager, FileIds):
+            return manager.require_path(room_id)
+        return self.path_of(room_id)
 
     def path_of(self, room_id: str) -> str | None:
         """The path of the notebook a room id names."""
         path = room_id_path(room_id)
-        if path is not None:
-            return path
         manager = self._file_id_manager()
-        if manager is None:
+        if path is not None:
+            if manager is None and path and path_room_id(notebook_path(path)) == room_id:
+                return path
             return None
-        return manager.get_path(room_id)
+        return manager.get_path(room_id) if manager is not None else None
+
+    async def save_room(self, path: str, room_id: str, frontiers: list[ID]) -> None:
+        """Wait for the edits preceding Save, then persist the live room."""
+        room = self.server.rooms.get((KIND_NOTEBOOK, room_id))
+        for attempt in range(101):
+            if room is None or room.closed:
+                raise ValueError("The room is no longer open")
+            room._drain()
+            version = room.doc.oplog_vv
+            if all(version.includes_id(item) for item in frontiers):
+                break
+            if attempt == 100:
+                raise ValueError("The room has not received the edits")
+            await asyncio.sleep(0.05)
+        if self.require_path(room_id) != notebook_path(path):
+            raise ValueError("The notebook moved")
+        await self.server.flush_room(room)
+        state = self.store.states.get(room_id)
+        if (
+            room.closed
+            or state is None
+            or state.undone is not None
+            or self.require_path(room_id) != notebook_path(path)
+            or await self.store.last_modified(state.path) is None
+        ):
+            raise ValueError("Cannot confirm the notebook save")
 
     # -- admission
 
@@ -592,7 +783,7 @@ class LoroRoomService:
             # Loaded from its snapshot: that is what the file holds.
             state.base = normalize_notebook(room.export_canonical())
         self._stop_abandoned(room)
-        if self._poller is None and self.file_poll_interval > 0:
+        if self._poller is None:
             self._poller = asyncio.get_running_loop().create_task(self._poll_files())
 
     def _stop_abandoned(self, room: Room) -> None:
@@ -643,11 +834,27 @@ class LoroRoomService:
         return merged is not None
 
     async def _poll_files(self) -> None:
+        # More often just after a save, which Jupyter Server may undo.
+        interval = self.file_poll_interval
+        step = min(interval, SAVE_CHECK) if interval > 0 else SAVE_CHECK
+        waited = 0.0
         while True:
-            await asyncio.sleep(self.file_poll_interval)
+            await asyncio.sleep(step)
+            waited += step
+            is_due = 0 < interval <= waited
+            if is_due:
+                waited = 0.0
             for room in self.server.live_rooms():
+                state = self.store.states.get(room.id)
+                is_new = state is not None and (state.written or state.undone) is not None
+                # One that was deleted in Jupyter has no path any more.
+                if not (is_due or is_new) or self.path_of(room.id) is None:
+                    continue
                 try:
                     await self.check_file(room.id)
+                    if state is not None and state.undone is not None:
+                        room.canonical_dirty = True
+                        await self.server.flush_room(room)
                 except Exception:
                     get_logger().exception("Checking the file of room %s failed", room.id)
 

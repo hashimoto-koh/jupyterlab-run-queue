@@ -9,6 +9,7 @@ import json
 import typing as t
 import uuid
 from dataclasses import asdict
+from itertools import groupby
 
 import jupyter_server
 import jupyter_server.services
@@ -18,9 +19,11 @@ import zmq
 from jupyter_core.utils import ensure_async
 
 from jupyterlab_run_queue.actions import (
+    _apply_terminal_controls,
     _execute_snippet,
     _get_cell_in_time,
     _stdin_hook,
+    _stream_text,
 )
 from jupyterlab_run_queue.displays import DisplayRegistry, ExecutionDisplays
 from jupyterlab_run_queue.log import get_logger
@@ -49,6 +52,9 @@ WATCH_INTERVAL = 0.5
 
 #: Seconds between two cleanings of the results.
 CLEAN_INTERVAL = 600
+
+#: Seconds a document that is being opened is waited for, to look at its cells.
+LOOK_TIMEOUT = 5
 
 #: Seconds a kernel whose process died is waited for: it may be restarted.
 DEAD_KERNEL_TIMEOUT = 30
@@ -87,6 +93,27 @@ async def _connect_stdin(client: t.Any) -> None:
         context.setsockopt(zmq.IMMEDIATE, 0)
     if not await ensure_async(socket.poll(STDIN_TIMEOUT * 1000, zmq.POLLOUT)):
         get_logger().warning("The kernel may not be able to ask for an input yet.")
+
+
+def _size(outputs: list[dict[str, t.Any]]) -> dict[str, int]:
+    """How much a notebook has of these: with it, a page sees whether some did not come.
+
+    What a stream gets in a row is one output, and shows what a terminal would.
+    Its text is measured as a browser does, in units of UTF-16.
+    """
+    count = length = 0
+    for name, group in groupby(outputs, _stream_name):
+        if name is None:
+            count += len(list(group))
+            continue
+        text, _ = _apply_terminal_controls("", "".join(_stream_text(o["text"]) for o in group), 0)
+        count += 1
+        length += len(text.encode("utf-16-le", "surrogatepass")) // 2
+    return {"outputs_count": count, "outputs_length": length}
+
+
+def _stream_name(output: dict[str, t.Any]) -> str | None:
+    return output.get("name") if output.get("output_type") == "stream" else None
 
 
 class ExecutionStack:
@@ -405,6 +432,7 @@ class ExecutionStack:
                 self.__cell_of.pop(self.__latest.get(cell, ""), None)
                 self.__latest[cell] = request.request_id
                 self.__cell_of[request.request_id] = cell
+                self.store.ran(*cell, request.request_id, t.cast(float, request.started))
 
         cell = (
             (request.document_id, request.cell.cell_id)
@@ -520,6 +548,38 @@ class ExecutionStack:
             "kernel_id": request.kernel_id,
         }
 
+    async def last_runs(
+        self, document_id: str, cell_ids: set[str]
+    ) -> tuple[dict[str, t.Any] | None, bool]:
+        """The last run of each cell that the shared document has, and whether it could be read.
+
+        None too when it is not open here, or not shared: that is no failure.
+        """
+        if self.__resolver is None or not cell_ids:
+            return None, True
+        try:
+            runs = self.__resolver.last_runs(self._room_id(document_id), cell_ids)
+            return await asyncio.wait_for(runs, LOOK_TIMEOUT), True
+        except Exception as error:
+            get_logger().debug("The document cannot be read: %s", type(error).__name__)
+            return None, False
+
+    def is_superseded(self, result: dict[str, t.Any]) -> bool:
+        """Whether the cell of a result runs again or did, or that cannot be told."""
+        request_id = result["request_id"]
+        cell = (result["document_id"], result["cell_id"])
+        running = (queue.running for queue, _ in self.__queues.values())
+        return (
+            result["started"] is None
+            or self.__latest.get(cell, request_id) != request_id
+            or any(
+                (other.document_id, other.cell.cell_id) == cell and other.request_id != request_id
+                for other in running
+                if other is not None
+            )
+            or self.store.ran_again(result)
+        )
+
     async def dispose(self) -> None:
         get_logger().debug("Disposing ExecutionStack…")
         if self.__watcher is not None:
@@ -540,8 +600,9 @@ class ExecutionStack:
 
     def _ended(self, request: Request) -> None:
         """Hand the result over to the store."""
-        outputs, request.outputs = json.dumps(request.outputs), []
-        self.store.keep(request.result(), outputs)
+        outputs, request.outputs = request.outputs, []
+        result = {**request.result(), **_size(outputs)}
+        self.store.keep(result, json.dumps(outputs))
 
     def _forget(self, request_id: str) -> None:
         self.__requests.pop(request_id, None)

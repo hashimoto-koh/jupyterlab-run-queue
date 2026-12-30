@@ -99,12 +99,6 @@ the outputs unconditionally; an interrupted cell lost the stream it had read
 further than the server's last snapshot, and kept only the error that stopped
 it.
 
-A page writes only the outputs of the last run of a cell, as the server tells
-it, and only if nobody changed the cell since the page asked for them nor
-cleared it since the run started. When the run is over it compares the cell with
-the result, and does so again when something else comes. See _With the
-`outputRecovery` setting_ in the README for what that does not cover.
-
 ## Turning the recovery on
 
 The recovery is the `outputRecovery` setting of

@@ -7,18 +7,18 @@
 import type { LoroNotebook } from '@datalayer/nbmodel/jupyter';
 import type { CellChange } from '@jupyter/ydoc';
 import type { Signal } from '@lumino/signaling';
-import type { LoroList } from 'loro-crdt';
+import type { Delta, LoroList, LoroMap, LoroText } from 'loro-crdt';
+import { isAtEnd, placeToTell, streamName, tellFrom } from '../outputChanges';
 
 /**
- * Show the outputs that the server changes in place, as `update_display` does,
- * and those that come before others where they are.
+ * Show the outputs that the server changes in place, as `update_display` does.
  *
  * `@datalayer/nbmodel` (as of 2.1.1) tells JupyterLab of the outputs that are
  * added or removed, and of a stream that grows: a display that is updated was
  * right in the notebook, and old on the page until it was loaded again.
  *
  * JupyterLab always puts an output at the end, so that what follows the one
- * that changed is told again too. See `tellInPlace` for when some come before.
+ * that changed is told again too. See `tellInPlace` for those that are new.
  */
 export function followOutputUpdates(notebook: LoroNotebook): void {
   // The first output to tell again, by cell.
@@ -31,11 +31,7 @@ export function followOutputUpdates(notebook: LoroNotebook): void {
       const outputs = cell?.cell_type === 'code' ? cell.getOutputs() : [];
       if (cell && index < outputs.length) {
         (cell.changed as Signal<unknown, CellChange>).emit({
-          outputsChange: [
-            { retain: index },
-            { delete: outputs.length - index },
-            { insert: outputs.slice(index) as any }
-          ]
+          outputsChange: tellFrom(index, outputs.length, outputs)
         });
       }
     }
@@ -47,9 +43,7 @@ export function followOutputUpdates(notebook: LoroNotebook): void {
       // Once the notebook has told the rest of the batch.
       queueMicrotask(tell);
     }
-    // From the one before it, for the same reason as `tellInPlace`.
-    const first = Math.max(index - 1, 0);
-    updated.set(treeId, Math.min(first, updated.get(treeId) ?? first));
+    updated.set(treeId, Math.min(index, updated.get(treeId) ?? index));
   };
 
   const unsubscribe = notebook.doc.subscribe(batch => {
@@ -58,10 +52,9 @@ export function followOutputUpdates(notebook: LoroNotebook): void {
     }
     // Those that are new are told with what they hold.
     const added = new Map<unknown, Set<number>>();
-    const countOf = (target: any): number =>
-      (notebook.doc.getContainerById(target) as LoroList | undefined)?.length ??
-      0;
-    for (const { target, path, diff } of batch.events) {
+    const startOf = (list: LoroList, index: number): number =>
+      placeToTell(index, i => streamName(list.get(i)));
+    for (const { path, diff } of batch.events) {
       if (path[2] === 'outputs' && path.length === 3 && diff.type === 'list') {
         const places = new Set<number>();
         let position = 0;
@@ -70,10 +63,6 @@ export function followOutputUpdates(notebook: LoroNotebook): void {
           position += insert?.length ?? retain ?? 0;
         }
         added.set(path[1], places);
-        const first = Math.min(...places);
-        if (first + places.size < countOf(target)) {
-          tellAgain(path[1] as string, first);
-        }
       }
     }
     for (const { target, path, diff } of batch.events) {
@@ -82,17 +71,32 @@ export function followOutputUpdates(notebook: LoroNotebook): void {
         continue;
       }
       if (path.length === 4 && diff.type === 'map') {
-        tellAgain(treeId, index);
+        const list = notebook.doc.getContainerById(target)!.parent();
+        tellAgain(treeId, startOf(list as LoroList, index));
       } else if (path.length === 5 && diff.type === 'text') {
-        // JupyterLab adds what a stream gets to the last output. This one is
-        // the last if nothing follows it: the usual case, told already.
+        // JupyterLab adds what a stream gets to the end of the last output. If
+        // it is that, the usual case, it is told already.
         const stream = notebook.doc.getContainerById(target)?.parent();
         const outputs = stream?.parent() as LoroList | undefined;
-        if (added.has(treeId) || index + 1 < (outputs?.length ?? 0)) {
-          tellAgain(treeId, index);
+        if (
+          outputs &&
+          (added.has(treeId) ||
+            index + 1 < outputs.length ||
+            !isAtEndOf(diff.diff, stream as LoroMap))
+        ) {
+          tellAgain(treeId, startOf(outputs, index));
         }
       }
     }
   });
   notebook.disposed.connect(unsubscribe);
+}
+
+/** Whether a change of the text of a stream put something at its end only. */
+export function isAtEndOf(parts: Delta<string>[], stream: LoroMap): boolean {
+  const text = stream.get('text') as unknown as LoroText | undefined;
+  return (
+    typeof text?.slice === 'function' &&
+    isAtEnd(parts, text.length, (start, end) => text.slice(start, end))
+  );
 }

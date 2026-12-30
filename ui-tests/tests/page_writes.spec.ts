@@ -1,14 +1,12 @@
-import { APIRequestContext, expect, test as base } from '@playwright/test';
+import { expect, test as base } from '@playwright/test';
 import { Device, gate, mark, TestNotebook } from './helpers';
 
 /*
- * The notebooks whose outputs the page writes. Without a shared document that
- * is every one: `yjs` as the backend, and no `jupyter-collaboration`. The
+ * Who writes the outputs: the page in a notebook that is not shared, and nobody
+ * but the server in one that is. Without a shared document no notebook is: `yjs` as the backend, and no `jupyter-collaboration`. The
  * environment variable says that the tests run so.
  */
 const NOT_SHARED = !!process.env.JUPYTER_UI_TEST_NOT_SHARED;
-const SETTINGS =
-  '/lab/api/settings/jupyterlab-run-queue:notebook-cell-executor';
 const POLL = { timeout: 20_000 };
 
 const test = base.extend<{ notebook: TestNotebook }>({
@@ -83,6 +81,45 @@ test.describe('a notebook that is not shared', () => {
     await expect(third.prompt(1)).toHaveText('[2]:');
     await expect(third.note(1)).toHaveCount(0);
     await third.close();
+  });
+
+  test('does not take the outputs of before a restart for new ones', async ({
+    browser,
+    notebook
+  }) => {
+    const code = 'import uuid; print("run", uuid.uuid4().hex)';
+    await notebook.create({ A: code });
+    const device = await Device.open(browser, notebook);
+    await device.runAll();
+    await expect(device.output(0)).toHaveText(/^\s*run \w+\s*$/, POLL);
+    await expect(device.prompt(0)).toHaveText('[1]:');
+    const text = async (page: Device): Promise<string> =>
+      ((await page.output(0).textContent()) ?? '').trim();
+    const old = await text(device);
+
+    // The other page restarts the kernel, and runs the cell again.
+    const other = await Device.open(browser, notebook);
+    await other.page.evaluate(() =>
+      (
+        window as any
+      ).jupyterapp.shell.currentWidget.sessionContext.session.kernel.restart()
+    );
+    await other.runAll();
+    await expect.poll(() => text(other), POLL).toMatch(/^run \w+$/);
+    await expect.poll(() => text(other), POLL).not.toBe(old);
+    await expect(other.prompt(0)).toHaveText('[1]:');
+    const last = await text(other);
+    // The first page has them, or it says where they are.
+    const says = async (): Promise<string> => {
+      const note = (await device.note(0).count())
+        ? await device.note(0).textContent()
+        : '';
+      return (await text(device)) === last ? 'has them' : (note ?? '');
+    };
+    await expect.poll(says, POLL).toMatch(/has them|kept on the server/);
+    await device.page.waitForTimeout(3000);
+    expect(await says()).toMatch(/has them|kept on the server/);
+    await Promise.all([device.close(), other.close()]);
   });
 
   test('an answer that comes late does not bring back an older run', async ({
@@ -294,27 +331,8 @@ for _ in range(12):
     print('same')
     time.sleep(0.3)`;
 
-test.describe('a shared notebook with the recovery setting', () => {
+test.describe('a shared notebook', () => {
   test.skip(NOT_SHARED);
-
-  const set = async (request: APIRequestContext, raw: string) =>
-    expect((await request.put(SETTINGS, { data: { raw } })).ok()).toBe(true);
-  test.beforeEach(({ request }) => set(request, '{"outputRecovery": true}'));
-  test.afterEach(({ request }) => set(request, '{}'));
-
-  test('does not show the outputs twice', async ({ browser, notebook }) => {
-    await notebook.create({ A: old(gate('A')), B: progress });
-    const device = await Device.open(browser, notebook);
-    await device.runAll();
-    await expect(device.output(0)).toHaveText(/^\s*out-A\s*$/, POLL);
-    await notebook.release();
-    await expect(device.output(1)).toHaveText(/^\s*done\s*$/, POLL);
-    await expect(device.output(0)).toHaveText(/^\s*out-A\s+end-A\s*$/);
-    await expect
-      .poll(() => notebook.saved(), POLL)
-      .toEqual(['out-A\nend-A\n', 'done\n']);
-    await device.close();
-  });
 
   for (const where of ['the page that ran it', 'another page']) {
     test(`does not bring back what is cleared on ${where}`, async ({
@@ -349,144 +367,107 @@ test.describe('a shared notebook with the recovery setting', () => {
     });
   }
 
-  test('a late result does not replace what another page runs', async ({
-    browser,
-    notebook
-  }) => {
-    await notebook.create({ A: gate('A') });
-    // The first page gets no news of the queue, nor the result it asks for.
-    let away = false;
-    let asked = false;
-    let go = (): void => undefined;
-    const held = new Promise<void>(resolve => (go = resolve));
-    const first = await Device.open(browser, notebook, async page => {
-      await page.route(/\/kernels\/[^/]+\/queue/, route =>
-        away ? route.abort() : route.continue()
-      );
-      await page.route(/\/documents\/[^/]+\/results\/./, async route => {
-        const response = await route.fetch();
-        asked = away = true;
-        await held;
-        await route.fulfill({ response });
-      });
-    });
-    const second = await Device.open(browser, notebook);
-    await first.runAll();
-    await expect(first.output(0)).toHaveText(/^\s*out-A\s*$/, POLL);
-    await notebook.release();
-    await expect.poll(() => asked, POLL).toBe(true);
-
-    await second.setSource(0, gate('B').replace("'go'", "'go2'"));
-    await second.runAll();
-    await expect(first.output(0)).toHaveText(/^\s*out-B\s*$/, POLL);
-    go();
-    await first.page.waitForTimeout(4000);
-    for (const page of [first, second]) {
-      await expect(page.output(0)).toHaveText(/^\s*out-B\s*$/);
-      await expect(page.prompt(0)).toHaveText('[*]:');
-    }
-    await notebook.release('go2');
-    await expect(first.output(0)).toHaveText(/^\s*out-B\s+end-B\s*$/, POLL);
-    await expect.poll(() => notebook.saved(), POLL).toEqual(['out-B\nend-B\n']);
-    await Promise.all([first.close(), second.close()]);
-  });
-
-  test('a late result does not replace a run that ended meanwhile', async ({
+  test('a page that the document does not reach says so, and writes nothing', async ({
     browser,
     notebook
   }) => {
     await notebook.create({ A: mark('A') });
-    let away = false;
-    let asked = false;
-    let go = (): void => undefined;
-    const held = new Promise<void>(resolve => (go = resolve));
-    const first = await Device.open(browser, notebook, async page => {
-      await page.route(/\/kernels\/[^/]+\/queue/, route =>
-        away ? route.abort() : route.continue()
-      );
-      await page.route(/\/documents\/[^/]+\/results\/./, async route => {
-        const response = await route.fetch();
-        asked = away = true;
-        await held;
-        await route.fulfill({ response });
-      });
-    });
-    const second = await Device.open(browser, notebook);
-    await first.runAll();
-    await expect.poll(() => asked, POLL).toBe(true);
-    // This one is so short that the first page may not see it start.
-    await second.setSource(0, mark('B'));
-    await second.runAll();
-    await expect(second.prompt(0)).toHaveText('[2]:', POLL);
-    await expect(first.output(0)).toHaveText(/^\s*out-B\s*$/, POLL);
-    go();
-    await first.page.waitForTimeout(6000);
-    for (const page of [first, second]) {
-      await expect(page.output(0)).toHaveText(/^\s*out-B\s*$/);
-      await expect(page.prompt(0)).toHaveText('[2]:');
-    }
-    await expect.poll(() => notebook.saved(), POLL).toEqual(['out-B\n']);
-    await Promise.all([first.close(), second.close()]);
-  });
-
-  test('a display that another cell updates stays up to date', async ({
-    browser,
-    notebook
-  }) => {
-    const show = 'from IPython.display import display, update_display\n';
-    const text = "({'text/plain': '%'}, raw=True, display_id='d');";
-    await notebook.create({
-      A: `${show}display${text.replace('%', 'old')}`,
-      B: `${show}import time\ntime.sleep(1)\nupdate_display${text.replace('%', 'new')}`
-    });
-    const pages = [
-      await Device.open(browser, notebook),
-      await Device.open(browser, notebook)
-    ];
-    await pages[0].runAll();
-    for (const page of pages) {
-      await expect(page.output(0)).toHaveText(/^\s*new\s*$/, POLL);
-    }
-    // Longer than the pages compare it with the result.
-    await pages[0].page.waitForTimeout(8000);
-    for (const page of pages) {
-      await expect(page.output(0)).toHaveText(/^\s*new\s*$/);
-    }
-    const shown = async () =>
-      (await notebook.cells())[0].outputs.map((o: any) =>
-        [o.data['text/plain']].flat().join('')
-      );
-    await expect.poll(shown, POLL).toEqual(['new']);
-    await Promise.all(pages.map(page => page.close()));
-  });
-
-  test('a page that was away while a cell ran again shows it once', async ({
-    browser,
-    notebook
-  }) => {
-    await notebook.create({ A: mark('A') });
-    const away = await Device.open(browser, notebook);
+    // The page does not hear of the notebook any more.
+    let deaf = false;
+    const device = await Device.open(browser, notebook, page =>
+      page.routeWebSocket(/ws\/notebook|collaboration\/room/, socket => {
+        const server = socket.connectToServer();
+        server.onMessage(message => deaf || socket.send(message));
+      })
+    );
     const other = await Device.open(browser, notebook);
-    await away.runAll();
-    for (const page of [away, other]) {
-      await expect(page.output(0)).toHaveText(/^\s*out-A\s*$/, POLL);
-    }
-    await away.disconnect();
+    await device.runAll();
+    await expect(device.output(0)).toHaveText(/^\s*out-A\s*$/, POLL);
+    await expect(device.prompt(0)).toHaveText('[1]:', POLL);
+
+    deaf = true;
+    // The new kernel gives the cell the number that it has.
+    await other.page.evaluate(async () => {
+      const { sessionContext } = (window as any).jupyterapp.shell.currentWidget;
+      await sessionContext.session.kernel.restart();
+    });
     await other.setSource(0, mark('B'));
     await other.runAll();
     await expect(other.output(0)).toHaveText(/^\s*out-B\s*$/, POLL);
-    await away.reconnect();
-    await expect(away.output(0)).toHaveText(/^\s*out-B\s*$/, {
+    await expect(other.prompt(0)).toHaveText('[1]:', POLL);
+    await expect(device.note(0)).toContainText('did not come to this page', {
       timeout: 40_000
     });
-    // Whatever the pages write once they hear of each other.
-    await away.page.waitForTimeout(8000);
-    for (const page of [away, other]) {
-      await expect(page.output(0)).toHaveText(/^\s*out-B\s*$/);
-      await expect(page.prompt(0)).toHaveText('[2]:');
-    }
+    await expect(device.output(0)).toHaveText(/^\s*out-A\s*$/);
+    await expect(other.note(0)).toHaveCount(0);
+
+    await device.note(0).getByRole('button').click();
+    const dialog = device.page.locator('.jp-Dialog');
+    await expect(dialog).toContainText('out-B');
+    await expect(dialog).toContainText('Reload the page');
+    await dialog.getByRole('button', { name: 'Close' }).click();
     await expect.poll(() => notebook.saved(), POLL).toEqual(['out-B\n']);
-    await Promise.all([away.close(), other.close()]);
+
+    deaf = false;
+    await device.page.reload();
+    await expect(device.output(0)).toHaveText(/^\s*out-B\s*$/, POLL);
+    await expect(device.note(0)).toHaveCount(0);
+    expect(await notebook.saved()).toEqual(['out-B\n']);
+    await Promise.all([device.close(), other.close()]);
+  });
+
+  test('a cell keeps its outputs when no kernel is chosen for it', async ({
+    browser,
+    notebook
+  }) => {
+    await notebook.create({ A: old(mark('A')) });
+    const device = await Device.open(browser, notebook);
+    const other = await Device.open(browser, notebook);
+    await expect(device.prompt(0)).toHaveText('[7]:', POLL);
+    await device.page.evaluate(async () => {
+      const { sessionContext } = (window as any).jupyterapp.shell.currentWidget;
+      // Then the user is asked for one at the next run.
+      sessionContext.kernelPreference = {
+        ...sessionContext.kernelPreference,
+        autoStartDefault: false,
+        shouldStart: false
+      };
+      await sessionContext.shutdown();
+    });
+    // Not `runAll`, which waits for the dialogs to be gone.
+    void device.page.evaluate(
+      () =>
+        void (window as any).jupyterapp.commands.execute('notebook:run-cell')
+    );
+    const dialog = device.page.locator('.jp-Dialog');
+    await expect(dialog).toContainText('Select Kernel', POLL);
+    await dialog.getByRole('button', { name: 'No Kernel' }).click();
+    await expect(dialog).toHaveCount(0);
+    await device.page.waitForTimeout(2000);
+    for (const { output, prompt } of [device, other].map(page => ({
+      output: page.output(0),
+      prompt: page.prompt(0)
+    }))) {
+      await expect(output).toContainText('out-A');
+      await expect(prompt).toHaveText('[7]:');
+    }
+    expect(await notebook.ran()).toBe('');
+    await Promise.all([device.close(), other.close()]);
+  });
+
+  test('shows the same output as often as it comes', async ({
+    browser,
+    notebook
+  }) => {
+    const show = "display({'text/plain': 'same'}, raw=True);";
+    await notebook.create({ A: `${show} ${show}` });
+    const device = await Device.open(browser, notebook);
+    await device.runAll();
+    await expect(device.output(0)).toHaveText(/^\s*same\s*same\s*$/, POLL);
+    await expect
+      .poll(async () => (await notebook.cells())[0].outputs.length, POLL)
+      .toBe(2);
+    await device.close();
   });
 
   test('keeps what the code clears and prints again', async ({

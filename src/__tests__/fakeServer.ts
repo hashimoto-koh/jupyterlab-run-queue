@@ -7,6 +7,7 @@
 import { ServerConnection } from '@jupyterlab/services';
 import { Signal } from '@lumino/signaling';
 import { codeDigest } from '../digest';
+import { normalizeServerOutputs, textLength } from '../outputReconciliation';
 
 export type Reply = { status: number; body?: any };
 type Intercept = (
@@ -23,6 +24,17 @@ class FakeRequest {
   ) {}
 }
 
+/** How many a notebook has of them: what a stream gets in a row is one. */
+const countOutputs = (outputs: any[] = []): number =>
+  outputs.filter(({ name }, i) => !name || name !== outputs[i - 1]?.name)
+    .length;
+
+/** What the server says of the size of the outputs. */
+export const sizeOf = (outputs: any[] = []): object => ({
+  outputs_count: countOutputs(outputs),
+  outputs_length: textLength(normalizeServerOutputs(outputs))
+});
+
 /** The run queue of one kernel, as the routes of the server show it. */
 export class FakeServer {
   generation = 'g1';
@@ -33,10 +45,14 @@ export class FakeServer {
   calls: { method: string; path: string; body: any }[] = [];
   expired: any[] = [];
   /** The last request that ran in each cell. */
-  latest = new Map<string, string>();
   otherActive = false;
   /** The changes of what waits that were made, by their operation ids. */
   operations = new Map<string, any>();
+  /** Whether the shared document has what a request wrote; null if not known. */
+  inDocument: (result: any) => boolean | null = ({ document_updated }) =>
+    document_updated === true;
+  /** Whether the shared document cannot be read now. */
+  isUnread = false;
   /** Changes an answer, or loses it. */
   intercept: Intercept | null = null;
 
@@ -62,9 +78,41 @@ export class FakeServer {
       started: request.started ?? this._now(),
       ended: this._now(),
       outputs: [],
+      ...sizeOf((extra as any).outputs),
       ...extra
     });
     this._start();
+  }
+
+  /** Queue cells, as any page may. */
+  add(cells: { cell_id: string; code: string }[], batchId = 'b'): any[] {
+    const requests = cells.map(({ cell_id, code }) => ({
+      request_id: `r${++this._ids}`,
+      cell_id,
+      batch_id: batchId,
+      seq: this._ids,
+      version: 1,
+      state: 'queued',
+      input_id: null,
+      code_digest: codeDigest(code).slice(0, 16),
+      excerpt: code
+    }));
+    this.active.push(...requests);
+    this._accepted += requests.length;
+    this._start();
+    return requests;
+  }
+
+  /** Do not keep a result any more. */
+  forget(requestId: string): void {
+    const index = this.ended.findIndex(r => r.request_id === requestId);
+    const [result] = this.ended.splice(index, 1);
+    const { request_id, cell_id, document_updated } = result;
+    this._forgotten.push(result);
+    this.expired.push({
+      ...{ request_id, cell_id, document_updated },
+      reason: 'kernel_limit'
+    });
   }
 
   restart(): void {
@@ -76,6 +124,8 @@ export class FakeServer {
     }
     this.generation = `g${Number(this.generation.slice(1)) + 1}`;
     this.batches.clear();
+    this.operations.clear();
+    this._accepted = 0;
   }
 
   submitted(): string[][] {
@@ -124,14 +174,33 @@ export class FakeServer {
 
   /** The clock of the server: every look at it is later than the one before. */
   private _now(): number {
-    return (this._time += 1);
+    const now = Date.now() / 1000 - this._behind;
+    return (this._time = Math.max(this._time + 1e-6, now));
   }
+
+  /** The server is started again after its clock was set back. */
+  setClockBack(seconds: number): void {
+    this._time = 0;
+    this._behind += seconds;
+  }
+
+  private _withDocument = (result: any): any => ({
+    ...result,
+    in_document: this.isUnread ? null : this.inDocument(result)
+  });
 
   /** What the answer about one request says. */
   private _described(request: any): any {
+    const isLater = ({ cell_id, seq, state, delivered }: any): boolean =>
+      cell_id === request.cell_id &&
+      seq > request.seq &&
+      !['queued', 'cancelled', 'skipped'].includes(state) &&
+      delivered !== false;
     return {
       ...request,
-      is_latest: this.latest.get(request.cell_id) === request.request_id
+      superseded: [...this.active, ...this.ended, ...this._forgotten].some(
+        isLater
+      )
     };
   }
 
@@ -140,7 +209,6 @@ export class FakeServer {
     if (first?.state === 'queued') {
       first.state = 'running';
       first.started = this._now();
-      this.latest.set(first.cell_id, first.request_id);
     }
     this._revision += 1;
   }
@@ -183,10 +251,13 @@ export class FakeServer {
           generation: this.generation,
           epoch: this.epoch,
           revision: this._revision,
-          time: this._now(),
+          last_seq: this._ids,
+          accepted: this._accepted,
           other_execution_active: this.otherActive,
           // As it is now, however long the answer takes.
-          requests: this.active.map(request => ({ ...request }))
+          requests: this.active.map(({ changed_by, ...request }) =>
+            query.get('changes') ? { ...request, changed_by } : request
+          )
         }
       };
     }
@@ -201,19 +272,7 @@ export class FakeServer {
       if (!body.batch_id.startsWith(`${this.epoch}.`)) {
         return refuse(410, 'epoch_expired');
       }
-      const requests = body.cells.map((cell: any) => ({
-        request_id: `r${++this._ids}`,
-        cell_id: cell.cell_id,
-        batch_id: body.batch_id,
-        seq: this._ids,
-        version: 1,
-        state: 'queued',
-        input_id: null,
-        code_digest: codeDigest(cell.code).slice(0, 16),
-        excerpt: cell.code
-      }));
-      this.active.push(...requests);
-      this._start();
+      const requests = this.add(body.cells, body.batch_id);
       this.batches.set(body.batch_id, { requests });
       return { status: 202, body: { requests } };
     }
@@ -241,13 +300,24 @@ export class FakeServer {
           (ids.length === 0 || ids.includes(r.request_id)) &&
           (!batch || r.batch_id === batch)
       );
-      return { status: 200, body: { results, expired: this.expired } };
+      return {
+        status: 200,
+        body: {
+          results: results.map(this._withDocument),
+          expired: this.expired.map(this._withDocument),
+          now: this._now(),
+          document_unread: this.isUnread
+        }
+      };
     }
     if (path.includes('/results/')) {
       const wanted = path.split('/').pop();
       const result = [...this.ended, ...this.active].find(
         r => r.request_id === wanted
       );
+      if (this.expired.some(r => r.request_id === wanted)) {
+        return refuse(410, 'result_expired');
+      }
       return result
         ? { status: 200, body: this._described(result) }
         : refuse(404, 'unknown_request');
@@ -317,8 +387,12 @@ export class FakeServer {
     return { status: 200, body: answer };
   }
 
+  private _forgotten: any[] = [];
   private _ids = 0;
+  /** How many were queued since the kernel started. */
+  private _accepted = 0;
   private _time = 0;
+  private _behind = 0;
   private _revision = 0;
 }
 

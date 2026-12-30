@@ -10,6 +10,7 @@ import {
   type LoroNotebookProviderOptions
 } from '@datalayer/loro-sync/jupyter';
 import { LoroNotebook, toPresenceUser } from '@datalayer/nbmodel/jupyter';
+import { URLExt } from '@jupyterlab/coreutils';
 import type { ISharedDocument } from '@jupyter/ydoc';
 import type {
   Contents,
@@ -47,6 +48,7 @@ export interface ILoroContentProviderOptions {
   ) => Promise<Response>;
   /** Options of the rooms: presence throttle, reconnection delays, the WebSocket class. */
   join?: LoroNotebookProviderOptions['join'];
+  onSaveFailed?: (path: string) => void;
   /**
    * Called when the server closes the room of an open notebook for good: what
    * is typed there from now on is not saved.
@@ -113,17 +115,57 @@ export class LoroContentProvider implements IContentProvider {
         contentProviderId: undefined
       });
     }
-    const [model, provider] = await Promise.all([
+    const metadata = () =>
       this._options.drive.get(localPath, {
         ...options,
         content: false,
         contentProviderId: undefined
-      }),
+      });
+    const [initial, provider] = await Promise.all([
+      metadata(),
       open.provider.then(async provider => {
         await provider.ready;
         return provider;
       })
     ]);
+    let model = initial;
+    // Context asks for the hash before comparing disk and client versions.
+    // A matching room write is our own save. Preserve genuine conflicts.
+    if (
+      options?.hash &&
+      !options.content &&
+      provider.room &&
+      model.last_modified
+    ) {
+      const { serverSettings, makeRequest } = this._options;
+      const id = encodeURIComponent(provider.room.id);
+      // Autosave can finish between the metadata and room requests.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await makeRequest(
+          this._sessionUrl(localPath) + '?roomId=' + id,
+          { method: 'GET' },
+          serverSettings
+        );
+        if (!response.ok) {
+          break;
+        }
+        const { saved } = await response.json();
+        if (!saved || this._find(localPath) !== open) {
+          break;
+        }
+        if (Date.parse(saved) === Date.parse(model.last_modified)) {
+          this._fileChanged.emit({
+            type: 'save',
+            oldValue: null,
+            newValue: model
+          });
+          break;
+        }
+        if (attempt === 0) {
+          model = await metadata();
+        }
+      }
+    }
     return {
       ...model,
       format: options?.format ?? 'json',
@@ -131,20 +173,57 @@ export class LoroContentProvider implements IContentProvider {
     };
   }
 
-  /**
-   * The server saves a room's notebook by itself, a moment after its last
-   * change: saving a notebook open on its room answers the file's model.
-   */
+  private _sessionUrl(path: string): string {
+    return URLExt.join(
+      this._options.serverSettings.baseUrl,
+      'api/loro/session',
+      ...path.split('/').map(encodeURIComponent)
+    );
+  }
+
+  /** Save the server's room after it receives the edits already made here. */
   async save(
     localPath: string,
     options: Partial<Contents.IModel> & Contents.IContentProvisionOptions = {}
   ): Promise<Contents.IModel> {
-    if (!this._find(localPath)) {
+    const open = this._find(localPath);
+    if (!open) {
       // A file that is not open on a room, as "Save As" writes one.
       return this._options.drive.save(localPath, {
         ...options,
         contentProviderId: undefined
       });
+    }
+    const provider = await open.provider;
+    await provider.ready;
+    const room = provider.room;
+    if (
+      !room ||
+      !provider.synced ||
+      provider.readOnly ||
+      open.path !== localPath
+    ) {
+      throw new Error(
+        'Cannot save until this notebook is connected and writable.'
+      );
+    }
+    const { serverSettings, makeRequest } = this._options;
+    const response = await makeRequest(
+      this._sessionUrl(localPath),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: room.id,
+          frontiers: room.doc.frontiers()
+        })
+      },
+      serverSettings
+    );
+    if (!response.ok || this._find(localPath) !== open) {
+      throw new Error(
+        'The server could not confirm the notebook save. Keep this page open and try saving again.'
+      );
     }
     return this.get(localPath, {
       type: options.type,
@@ -186,7 +265,24 @@ export class LoroContentProvider implements IContentProvider {
               // Where the file is now: it may have been renamed before a reconnection.
               path: open.path,
               token: serverSettings.token || undefined,
-              fetch: (url, init) => makeRequest(url, init, serverSettings)
+              fetch: async (url, init) => {
+                const requested = open.path;
+                for (let attempt = 0; ; attempt++) {
+                  const reply = await makeRequest(url, init, serverSettings);
+                  if (reply.status !== 503) {
+                    return reply;
+                  }
+                  if (attempt === 3) {
+                    throw new Error(
+                      'The notebook service is still unavailable. Try reopening the notebook and check the server log.'
+                    );
+                  }
+                  await new Promise(resolve => setTimeout(resolve, 500));
+                  if (notebook.isDisposed || open.path !== requested) {
+                    throw new Error('The notebook was closed or renamed.');
+                  }
+                }
+              }
             })
         });
         let synced = false;
@@ -197,6 +293,8 @@ export class LoroContentProvider implements IContentProvider {
           // Before it opened, the document's context shows why it did not.
           if (synced && 'fatal' in error && error.fatal) {
             onClosed?.(open.path, error.message);
+          } else if ('code' in error && error.code === 'notebook_save_failed') {
+            this._options.onSaveFailed?.(open.path);
           }
         });
         return provider;

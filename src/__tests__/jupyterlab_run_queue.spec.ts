@@ -9,7 +9,6 @@ import { executionOf } from '../executionMetadata';
 import {
   isOutputPrefix,
   reconcileOutputSnapshot,
-  StalledOutputs,
   normalizeServerOutputs
 } from '../outputReconciliation';
 import { KernelSubmissionQueue } from '../submissionQueue';
@@ -201,43 +200,5 @@ describe('jupyterlab-run-queue', () => {
     ['1234567\rabc', 'abc4567']
   ])('shows the stream %j as a terminal does', (text, shown) => {
     expect(normalizeServerOutputs([stream(text)])[0].text).toBe(shown);
-  });
-});
-
-describe('StalledOutputs', () => {
-  const out = (text: string) => [
-    { output_type: 'stream', name: 'stdout', text }
-  ];
-
-  it('leaves a document that is only late alone', () => {
-    const stalled = new StalledOutputs(2000);
-    expect(stalled.check(out('old\n'), out('1\n'), 0)).toBe(false);
-    expect(stalled.check(out('old\n'), out('1\n'), 1999)).toBe(false);
-    // It always lacks the last line, but it goes on.
-    for (let line = 1; line < 9; line++) {
-      const now = 1000 + 1000 * line;
-      expect(
-        stalled.check(out('1\n'.repeat(line)), out('1\n'.repeat(line + 1)), now)
-      ).toBe(false);
-    }
-    // Nothing new to bring, for long.
-    expect(stalled.check(out('done\n'), out('done\n'), 20_000)).toBe(false);
-    expect(stalled.check(out('done\n'), out('done\n'), 90_000)).toBe(false);
-    expect(stalled.check(out('done\n'), out('done\nmore\n'), 90_100)).toBe(
-      false
-    );
-  });
-
-  it('tells of one that stopped, until it goes on by itself', () => {
-    const stalled = new StalledOutputs(2000);
-    expect(stalled.check([], out('1\n'), 0)).toBe(false);
-    expect(stalled.check([], out('1\n2\n'), 2000)).toBe(true);
-    // What this page wrote is not the document going on.
-    stalled.wrote(out('1\n2\n'));
-    expect(stalled.check(out('1\n2\n'), out('1\n2\n3\n'), 2100)).toBe(true);
-    stalled.wrote(out('1\n2\n3\n'));
-    expect(stalled.check(out('other\n'), out('1\n'), 2200)).toBe(false);
-    // Cleared on the server.
-    expect(stalled.check(out('other\n'), [], 4200)).toBe(true);
   });
 });

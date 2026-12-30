@@ -5,6 +5,7 @@
 """The run queue when something goes wrong, on a real kernel."""
 
 import asyncio
+import functools
 import json
 import os
 import signal
@@ -72,7 +73,7 @@ async def test_what_follows_a_failure(open_client, tagged, how):
     ]
     assert client.ran() == ("ABO" if goes_on else "AO")
     if not goes_on:
-        assert client.saved("B") == ("old\n", 17)
+        assert await until(lambda: client.saved("B")) == ("old\n", 17)
 
 
 async def test_an_interrupt_is_not_held_against_the_next_cell(open_client):
@@ -378,7 +379,7 @@ async def test_a_cell_that_was_not_sent_keeps_its_outputs(open_client, stack, mo
         ["cancelled", "succeeded"] if when == "before" else ["lost", "skipped"]
     )
     assert client.ran() == ("BO" if when == "before" else "O")
-    assert client.saved("A") == ("old\n", 17)
+    assert await until(lambda: client.saved("A")) == ("old\n", 17)
     assert (await client.result(a))["delivered"] is False
 
 
@@ -518,8 +519,17 @@ async def test_a_renamed_notebook_gets_its_outputs(open_client, raw_fetch):
     client = await open_client("A", "B", "C")
     a, b, c = await client.submit(("A", gate("A")), ("B", mark("B")), ("C", mark("C")))
     await until(lambda: client.ran() == "A")
-    was = client.root.joinpath(client.path).read_text()
-    before = [client.saved(cell_id) for cell_id in "ABC"]
+
+    def whole():
+        """The file, which may just be written."""
+        text = client.root.joinpath(client.path).read_text()
+        try:
+            return json.loads(text) and text
+        except ValueError:
+            return None
+
+    was = await until(whole)
+    before = [await until(functools.partial(client.saved, cell_id)) for cell_id in "ABC"]
 
     await raw_fetch(
         *("api", "contents", client.path),
@@ -532,9 +542,10 @@ async def test_a_renamed_notebook_gets_its_outputs(open_client, raw_fetch):
 
     assert await states(client, a, b, c) == ["succeeded"] * 3
     await until(lambda: client.saved("C") == ("C\n", 3))
-    assert client.saved("A") == ("A\n", 1)
+    assert await until(lambda: client.saved("A")) == ("A\n", 1)
     client.path = "test.ipynb"
-    assert [client.saved(cell_id) for cell_id in "ABC"] == before
+    for cell_id, cell in zip("ABC", before, strict=True):
+        assert await until(functools.partial(client.saved, cell_id)) == cell
     replaced = await client.fetch(*("api", "loro", "session", client.path), method="PUT", body="{}")
     stranger = json.loads(replaced.body)["roomId"]
     assert stranger != client.document_id
@@ -854,13 +865,13 @@ async def test_a_display_is_updated_where_it_is_shown(open_client):
     await client.ended(c)
 
     def shown(cell_id, notebook):
-        cells = json.loads(notebook.root.joinpath(notebook.path).read_text())["cells"]
+        cells = notebook.cells() or [{"id": cell_id, "outputs": []}]
         outputs = next(cell for cell in cells if cell["id"] == cell_id)["outputs"]
         return ["".join(o["data"]["text/plain"]) for o in outputs if "data" in o]
 
     await until(lambda: shown("A", client) == shown("B", client) == ["three"])
     # Another notebook of the kernel has its own.
-    assert shown("A", other) == ["elsewhere"]
+    assert await until(lambda: shown("A", other)) == ["elsewhere"]
 
     async def kept():
         results = [await client.ended(request_id) for request_id in (a, b)]
@@ -891,15 +902,14 @@ async def test_outputs_are_cleared_when_the_next_one_comes(open_client):
     assert texts == ["1\n", "2\n", ""]
     # A page that hid what the user cleared has to know that this was the code.
     assert [r["clears"] for r in results] == [0, 1, 1]
-    # And a page that shares the notebook, whether there was anything to clear in it.
-    assert [r["emptied"] for r in results] == [0, 1, 1]
     await until(lambda: client.saved("C") == ("", 3))
-    assert [client.saved(cell_id)[0] for cell_id in "AB"] == ["1\n", "2\n"]
+    for cell_id, text in (("A", "1\n"), ("B", "2\n")):
+        assert (await until(functools.partial(client.saved, cell_id)))[0] == text
 
     code = "from IPython.display import clear_output\nclear_output()\nprint('3')\nclear_output()"
     (last,) = await client.submit(("A", code))
     result = await client.ended(last)
-    assert (result["clears"], result["emptied"]) == (2, 1)
+    assert result["clears"] == 2
 
 
 # -- limits (T03, T14)

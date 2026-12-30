@@ -221,11 +221,109 @@ describe.each([
     expect(all[place].text).toBe('1\n2\n');
     expect(outputs.toJSON()).toEqual(all);
     expect(page.getOutputs()).toEqual(all);
-    if (_name === 'Yjs') {
-      expect(failed).not.toHaveBeenCalled();
-    }
+    expect(failed).not.toHaveBeenCalled();
     failed.mockRestore();
   });
+
+  it.each<[string, any[], (server: any) => void]>([
+    [
+      'the first goes',
+      [stream('old\n'), stream('new\n')],
+      server => server.updateOutputs(0, 1, [])
+    ],
+    [
+      'the last goes',
+      [stream('old\n'), stream('new\n')],
+      server => server.updateOutputs(1, 2, [])
+    ],
+    [
+      'both go, and what is around them stays',
+      [display('a'), stream('1\n'), stream('2\n'), display('b')],
+      server => server.updateOutputs(1, 3, [])
+    ],
+    [
+      'one goes that comes later',
+      [stream('1\n'), stream('2\n'), display('a'), display('b')],
+      server => server.updateOutputs(3, 4, [])
+    ],
+    [
+      'one is replaced that comes later',
+      [stream('1\n'), stream('2\n'), display('a'), display('b')],
+      server => server.updateOutputs(2, 3, [display('0')])
+    ],
+    [
+      'the last is replaced',
+      [display('a'), stream('1\n'), stream('2\n')],
+      server => server.updateOutputs(2, 3, [display('0')])
+    ],
+    [
+      'a stream gets more that comes later',
+      [stream('1\n'), stream('2\n'), stream('e\n', 'stderr'), display('a')],
+      server => server.appendStreamOutput(2, 'f\n')
+    ],
+    [
+      'the first gets more',
+      [stream('1\n'), stream('2\n')],
+      server => server.appendStreamOutput(0, '0\n')
+    ],
+    [
+      'another comes at the end',
+      [stream('1\n'), stream('2\n'), display('a')],
+      server => server.updateOutputs(3, 3, [stream('3\n')])
+    ],
+    [
+      'the last is replaced by another of its name',
+      [display('a'), stream('1\n'), display('b')],
+      server => {
+        server.updateOutputs(1, 3, [stream('2\n')]);
+        server.updateOutputs(1, 2, []);
+        server.updateOutputs(1, 1, [stream('3\n')]);
+      }
+    ],
+    [
+      'a display before the last stream changes',
+      [display('a'), stream('1\n'), display('b'), stream('2\n')],
+      server => server.updateOutputs(2, 3, [display('0')])
+    ],
+    [
+      'what was between them goes',
+      [stream('1\n'), display('a'), stream('2\n'), display('b')],
+      server => {
+        server.updateOutputs(1, 2, []);
+        server.updateOutputs(2, 3, []);
+      }
+    ]
+  ])(
+    'shows two streams of one name in a row as one, also when %s',
+    async (_, before, change) => {
+      const { server, page, sync } = open();
+      await later();
+      const { outputs } = fakeCell(page).model;
+      // As JupyterLab makes them one, and as few as they can be.
+      const joined = (all: any[]): string[] =>
+        all.reduce<string[]>((texts, { name, text, data }, i) => {
+          if (name && name === all[i - 1]?.name) {
+            texts.push(texts.pop() + text);
+          } else {
+            texts.push(name ? `${name} ${text}` : data['text/plain']);
+          }
+          return texts;
+        }, []);
+      server.setOutputs([]);
+      before.forEach((output, i) => server.updateOutputs(i, i, [output]));
+      await sync();
+      expect(joined(outputs.toJSON())).toEqual(joined(before));
+      expect(page.getOutputs()).toEqual(before);
+      const failed = jest.spyOn(console, 'error').mockReturnValue();
+      change(server);
+      await sync();
+      expect(failed).not.toHaveBeenCalled();
+      failed.mockRestore();
+      const all = server.getOutputs();
+      expect(joined(outputs.toJSON())).toEqual(joined(all));
+      expect(page.getOutputs()).toEqual(all);
+    }
+  );
 
   it('shows the outputs of a cell that the page cleared at the same time', async () => {
     // Either of them may win.

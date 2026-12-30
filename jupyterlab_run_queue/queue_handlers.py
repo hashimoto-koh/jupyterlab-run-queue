@@ -29,6 +29,7 @@ from jupyterlab_run_queue.run_queue import (
     KernelQueue,
     QueueError,
     Seen,
+    wall_time,
 )
 
 if t.TYPE_CHECKING:
@@ -200,7 +201,7 @@ def cells_of(items: list[t.Any]) -> list[Cell]:
 
 
 class QueueHandler(QueueAPIHandler):
-    """``/kernels/<kernel_id>/queue?document_id=``"""
+    """``/kernels/<kernel_id>/queue?document_id=[&changes=1]``"""
 
     @tornado.web.authenticated
     @answers_queue_errors
@@ -209,7 +210,8 @@ class QueueHandler(QueueAPIHandler):
         queue, document_id = await self.queue_of(
             kernel_id, self.get_query_argument("document_id"), READ
         )
-        self.answer({**queue.view(document_id), "idle_shutdown": self.idle_shutdown(kernel_id)})
+        view = queue.view(document_id, bool(self.get_query_argument("changes", "")))
+        self.answer({**view, "idle_shutdown": self.idle_shutdown(kernel_id)})
 
     def idle_shutdown(self, kernel_id: str) -> dict[str, t.Any] | None:
         """When the server stops the kernel by itself, None if it does not.
@@ -380,9 +382,7 @@ class KernelResultHandler(QueueAPIHandler):
         if asked is not None:
             answer["input"] = asdict(asked.input_request)
         outputs = select(await self._stack.outputs(request))
-        # Asked last: as sure as can be when the answer leaves.
-        latest = self._stack.is_latest(request_id)
-        self.answer({**answer, "is_latest": latest, "outputs": outputs})
+        self.answer({**answer, "outputs": outputs})
 
 
 class DocumentHandler(QueueAPIHandler):
@@ -432,7 +432,27 @@ class DocumentResultsHandler(QueueAPIHandler):
                     results = store.of_document(document_id, ids)
             if batch_id is not None:
                 results = [r for r in results if r["batch_id"] == batch_id]
-            self.answer({"document_id": document_id, "results": results, "expired": expired})
+            cells = {result["cell_id"] for result in (*results, *expired)}
+            runs, is_read = await self._stack.last_runs(document_id, cells)
+
+            def shown(items: list[dict[str, t.Any]]) -> list[dict[str, t.Any]]:
+                """With whether the shared document has each; None if that is not known."""
+                return [
+                    {**i, "in_document": runs and runs[i["cell_id"]] == i["request_id"]}
+                    for i in items
+                ]
+
+            self.answer(
+                {
+                    "document_id": document_id,
+                    "results": shown(results),
+                    "expired": shown(expired),
+                    # Whether it is worth asking again.
+                    "document_unread": not is_read,
+                    # With it a client sees which ones ended since it is there.
+                    "now": wall_time(),
+                }
+            )
             return
         result = store.describe(request_id) if known else None
         if result is None or result["document_id"] != document_id:
@@ -443,8 +463,9 @@ class DocumentResultsHandler(QueueAPIHandler):
         outputs = await store.outputs(request_id)
         if outputs is None:
             raise QueueError(410, "result_expired", "The result was removed.", cause="missing")
-        latest = self._stack.is_latest(request_id)
-        self.answer({**result, "is_latest": latest, "outputs": select(outputs)})
+        # Nothing is awaited from here on: this is how it is now.
+        superseded = self._stack.is_superseded(result)
+        self.answer({**result, "outputs": select(outputs), "superseded": superseded})
 
 
 def queue_routes(options: dict[str, t.Any], kernel_id: str) -> list[tuple]:

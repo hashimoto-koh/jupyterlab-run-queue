@@ -62,6 +62,55 @@ test('a cell that waits keeps what it shows, and says that it waits', async ({
   await Promise.all([device.close(), other.close()]);
 });
 
+test('a page knows that a run came, whatever was cleared of it', async ({
+  browser,
+  notebook
+}) => {
+  test.setTimeout(90_000);
+  await notebook.create({
+    A: mark('A'),
+    B: "from IPython.display import clear_output\nprint('1')\nclear_output()\nprint('2')"
+  });
+  const devices = [
+    await Device.open(browser, notebook),
+    await Device.open(browser, notebook)
+  ];
+  const named = ({ page }: Device): Promise<unknown[]> =>
+    page.evaluate(() => {
+      const { sharedModel } = (window as any).jupyterapp.shell.currentWidget
+        .content.model;
+      return sharedModel.cells.map((cell: any) =>
+        sharedModel.getState(`jupyterlab_run_queue:${cell.getId()}`)
+      );
+    });
+  await devices[0].runAll();
+  for (const device of devices) {
+    await expect(device.output(1)).toHaveText('2', POLL);
+    await expect
+      .poll(async () => (await named(device)).filter(Boolean).length, POLL)
+      .toBe(2);
+  }
+  const first = await named(devices[0]);
+  expect(await named(devices[1])).toEqual(first);
+  // One clears it for both.
+  await devices[1].command('notebook:clear-all-cell-outputs');
+  await expect(devices[0].output(1)).toHaveText('', POLL);
+  // For longer than a page waits for the outputs.
+  await devices[0].page.waitForTimeout(13_000);
+  for (const { page } of devices) {
+    await expect(page.locator('.jp-RunQueue-note')).toHaveCount(0);
+  }
+  // It is about the document, not a part of the notebook.
+  await devices[0].command('docmanager:save');
+  await expect
+    .poll(async () => (await notebook.saved()).join(), POLL)
+    .not.toContain('2');
+  expect(JSON.stringify(await notebook.cells())).not.toContain(
+    first[0] as string
+  );
+  await Promise.all(devices.map(device => device.close()));
+});
+
 test('a cell that runs again is shown as running, on every page', async ({
   browser,
   notebook
@@ -468,8 +517,22 @@ test('a result that is not in the notebook can be seen and put there', async ({
   await expect(first.output(0)).toContainText('out-A', POLL);
   await first.command('notebook:clear-all-cell-outputs');
   await expect.poll(() => notebook.saved(), POLL).toEqual(['']);
+  // As if the server could not write into the notebook: it does not name the run.
+  const other = await Device.open(browser, notebook);
+  const name = (value?: string): Promise<string> =>
+    other.page.evaluate(run => {
+      const { sharedModel } = (window as any).jupyterapp.shell.currentWidget
+        .content.model;
+      const key = `jupyterlab_run_queue:${sharedModel.cells[0].getId()}`;
+      if (run !== undefined) {
+        sharedModel.setState(key, run);
+      }
+      return sharedModel.getState(key);
+    }, value);
+  await expect.poll(async () => typeof (await name()), POLL).toBe('string');
+  const run = await name();
+  await name('');
   await first.close();
-  // As if the server could not write into the notebook.
   let expired = true;
   const device = await Device.open(browser, notebook, page =>
     page.route(/\/documents\/[^/]+\/results/, async route => {
@@ -502,7 +565,9 @@ test('a result that is not in the notebook can be seen and put there', async ({
   await expect(device.note(0)).toHaveCount(0);
   await expect.poll(() => notebook.saved(), POLL).toEqual(['out-A\n']);
   expect(await notebook.ran()).toBe('A');
-  await device.close();
+  // The other pages are told whose they are.
+  await expect.poll(() => name(), POLL).toBe(run);
+  await Promise.all([device.close(), other.close()]);
 });
 
 test('a display is updated in every cell that shows it, and in the file', async ({

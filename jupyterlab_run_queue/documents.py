@@ -10,6 +10,12 @@ import typing as t
 
 from jupyter_core.utils import ensure_async
 
+from jupyterlab_run_queue.file_ids import (
+    FileIds,
+    IndexUnavailableError,
+    index_notebook,
+    notebook_path,
+)
 from jupyterlab_run_queue.loro_service import path_room_id, room_id_path
 from jupyterlab_run_queue.resolver import YJS_ROOM_PREFIX
 from jupyterlab_run_queue.run_queue import QueueError
@@ -20,7 +26,7 @@ class Documents:
     from its path when there is no file id service.
 
     Args:
-        file_id_manager: returns the ``jupyter_server_fileid`` manager, or None.
+        file_id_manager: returns the file id manager of the server, or None.
         session_manager: returns the session manager of the server.
     """
 
@@ -63,22 +69,27 @@ class Documents:
         path = room_id_path(document_id)
         if path is None:
             manager = self._file_id_manager()
+            if isinstance(manager, FileIds):
+                return manager.require_path(document_id)
             path = manager.get_path(document_id) if manager is not None else None
         return path.strip("/") if path else None
 
     def id_of(self, path: str) -> str | None:
         """The id of the notebook at a path, None if there is no such file."""
+        path = notebook_path(path)
+        if not path:
+            return None
         manager = self._file_id_manager()
         if manager is None:
-            return path_room_id(path.strip("/"))
-        return manager.index(path.strip("/"))
+            return path_room_id(path)
+        return index_notebook(manager, path)
 
     async def _sessions(self) -> list[tuple[str, str | None]]:
         """The path and the kernel of every session."""
         return [
             (
                 # The drive an older jupyter-collaboration opened its notebooks from.
-                session["path"].removeprefix("RTC:").strip("/"),
+                notebook_path(session["path"].removeprefix("RTC:")),
                 (session.get("kernel") or {}).get("id"),
             )
             for session in await ensure_async(self._session_manager().list_sessions())
@@ -110,6 +121,10 @@ class Documents:
 
         One without any session was closed, and moved nowhere.
         """
-        path = self.path_of(document_id)
+        try:
+            path = self.path_of(document_id)
+        except IndexUnavailableError:
+            # A busy index does not mean an accepted request moved kernels.
+            return False
         kernels = {kernel for p, kernel in await self._sessions() if p == path}
         return bool(kernels) and kernel_id not in kernels

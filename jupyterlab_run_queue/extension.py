@@ -18,10 +18,10 @@ from traitlets import Enum, Float, Int, Unicode, default
 
 from jupyterlab_run_queue.documents import Documents
 from jupyterlab_run_queue.execution_stack import ExecutionStack
+from jupyterlab_run_queue.file_ids import CONTENTS_EVENTS, FileIds
 from jupyterlab_run_queue.handlers import (
     ExecuteHandler,
     InputHandler,
-    OutputRecoverySettingHandler,
     RequestHandler,
 )
 from jupyterlab_run_queue.log import get_logger
@@ -46,7 +46,9 @@ YJS_NOTEBOOK_PLUGINS = (
 #: Environment variable naming the collaboration backend, `loro` or `yjs`.
 BACKEND_ENV = "JUPYTERLAB_RUN_QUEUE_COLLABORATION_BACKEND"
 
-STOP_TIMEOUT = 3
+# The worker gets up to 3 seconds, then the result writer needs its own budget.
+STOP_TIMEOUT = 35
+ROOM_STOP_TIMEOUT = 30
 
 #: The events Jupyter Server emits when a kernel is started, interrupted, restarted…
 KERNEL_ACTIONS = "https://events.jupyter.org/jupyter_server/kernel_actions/v1"
@@ -99,7 +101,7 @@ class RunQueueApp(ExtensionApp):
         help=(
             "Seconds between two checks of an open notebook's file for changes made "
             "outside its room, which are merged into the room. 0 only checks when "
-            "the room is saved."
+            "the room is saved, and just after."
         ),
     )
 
@@ -251,15 +253,13 @@ class RunQueueApp(ExtensionApp):
             get_logger().warning("%i collaboration extensions found.", n_extensions)
         return YjsDocumentResolver(next(iter(rtc_extensions)))
 
-    def _loro_service(self):
+    def _loro_service(self, file_ids: FileIds):
         from jupyterlab_run_queue.loro_service import LoroRoomService
 
         snapshot_dir = self.loro_snapshot_dir or str(self._data_dir())
-        settings = self.serverapp.web_app.settings
         return LoroRoomService(
             self.serverapp.contents_manager,
-            # Looked up at each use: the file id extension may load after this one.
-            lambda: settings.get("file_id_manager"),
+            file_ids,
             snapshot_dir,
             save_delay=self.loro_save_delay,
             file_poll_interval=self.loro_file_poll_interval,
@@ -296,13 +296,23 @@ class RunQueueApp(ExtensionApp):
                 "runQueueConflicts"
             ] = json.dumps(conflicts)
             return
+
+        def file_ids():
+            # Looked up at each use: the file id extension may load after this one.
+            return self.serverapp.web_app.settings.get("file_id_manager")
+
         if self.collaboration_backend == BACKEND_LORO:
             from jupyterlab_run_queue.loro_handlers import (
                 LoroSessionHandler,
                 room_websocket_handler,
             )
 
-            self.loro_service = self._loro_service()
+            file_ids = FileIds(file_ids, self._data_dir() / "file_ids.db")
+            self._follow_files = file_ids.follow
+            self.serverapp.event_logger.add_modifier(
+                schema_id=CONTENTS_EVENTS, modifier=self._follow_files
+            )
+            self.loro_service = self._loro_service(file_ids)
             resolver = self.loro_service.resolver
             self._disable_yjs_notebooks()
             self.handlers.extend(
@@ -330,8 +340,7 @@ class RunQueueApp(ExtensionApp):
             self.collaboration_backend
         )
         documents = Documents(
-            # Looked up at each use: the file id extension may load after this one.
-            lambda: web_settings.get("file_id_manager"),
+            file_ids,
             lambda: self.serverapp.session_manager,
         )
         self._execution_stack = ExecutionStack(
@@ -379,11 +388,6 @@ class RunQueueApp(ExtensionApp):
                     RequestHandler,
                     options,
                 ),
-                (
-                    "/api/run-queue/settings/output-recovery",
-                    OutputRecoverySettingHandler,
-                    {},
-                ),
             ]
         )
 
@@ -416,7 +420,21 @@ class RunQueueApp(ExtensionApp):
             self.serverapp.event_logger.remove_listener(
                 schema_id=KERNEL_ACTIONS, listener=self._on_kernel_action
             )
-            await asyncio.wait_for(self._execution_stack.dispose(), timeout=STOP_TIMEOUT)
+            try:
+                await asyncio.wait_for(self._execution_stack.dispose(), timeout=STOP_TIMEOUT)
+            except asyncio.TimeoutError:
+                get_logger().warning("Timed out stopping the queue. Some results may be unsaved.")
+            except Exception as error:
+                get_logger().error("Cannot finish stopping the queue: %s", type(error).__name__)
         if getattr(self, "loro_service", None) is not None:
             get_logger().info("Saving the Loro notebook rooms…")
-            await self.loro_service.stop()
+            try:
+                await asyncio.wait_for(self.loro_service.stop(), timeout=ROOM_STOP_TIMEOUT)
+            except asyncio.TimeoutError:
+                get_logger().warning("Timed out saving the notebook rooms.")
+            except Exception as error:
+                get_logger().error("Cannot save the notebook rooms: %s", type(error).__name__)
+            finally:
+                self.serverapp.event_logger.remove_modifier(
+                    schema_id=CONTENTS_EVENTS, modifier=self._follow_files
+                )

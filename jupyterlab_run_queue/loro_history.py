@@ -46,11 +46,10 @@ if t.TYPE_CHECKING:
 
 #: The room refuses the page for good: it must load the notebook again.
 CLOSE_RELOAD = 4003
-RELOAD_MERGED = (
-    "This page was edited while it was away for long. The edits are in the notebook: reload the "
-    "page to go on."
+RELOAD_MERGED = "Your offline edits are in the notebook. Please reload the page."
+RELOAD_TOO_OLD = (
+    "Copy any unsaved edits before reloading this page. The page was offline too long to sync."
 )
-RELOAD_TOO_OLD = "This page was away for too long to catch up: reload it to go on."
 
 
 def release_memory() -> None:

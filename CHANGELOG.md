@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0+1
 
 ### JupyterLab Run Queue
 
@@ -30,7 +30,23 @@
   cells of the notebook that show the display.
 - The history of a Loro room is cut when it is large.
 - A notebook file no longer disappears, or goes back to older outputs, when it is saved while it
-  is checked for changes. A save that failed is tried again.
+  is checked for changes. A save that failed, or that Jupyter Server undid, is done again; no file is
+  renamed for that, and what somebody else wrote meanwhile is merged. The file that Jupyter Server moved
+  aside is another notebook, and may be deleted.
+- Loro keeps its own file ID index. Equivalent spellings of an API path share a room.
+  Jupyter renames move IDs even for folders with brackets in their names and retire stale
+  destination IDs even when the source has never been opened.
+- Loro saves the notebook even when its snapshot cannot be written. Explicit saves wait
+  for the page's edits and report failures. JupyterLab recognizes saves by the same room.
+  Startup checks SQLite tables and indexes, and a cold room retries a busy index.
+- Rooms keep their unsaved history in memory while snapshot writes fail. After a restart,
+  a page with ambiguous edits is asked to reload to prevent duplicate edits and outputs.
+  Pages warn when notebook saves fail repeatedly. Recovery instructions fit in a notification
+  even for long file names. Pages whose offline edits were merged ask only for a reload.
+- The page rechecks missing outputs in case another page cleared them. The _Give up_
+  warning explains that a submission can still arrive after _Stop After Current Cell_.
+- With the standard file contents manager, a replaced `.invalid` file is detected even when its
+  size and modification time match those of its predecessor.
 - JupyterLab queues the cells of a **Run All**, or of a selection, in one request. The page can be
   closed once the status bar no longer says that cells are being sent.
 - A lost answer is asked for again with the same id. A batch that was refused, or meant for a kernel
@@ -57,11 +73,11 @@
 - With `jupyterlab-freeze`, frozen cells do not run.
 - A display that is updated (`update_display`) changes on the open pages too, not only in the
   notebook, and stays before the outputs that follow it.
-- With `outputRecovery`, the outputs of a running cell are not doubled when the shared notebook is only
-  a little late: the page writes them once nothing has come for two seconds.
 - What the page sends about a kernel goes in the order the user asked, also between two notebooks that
   share the kernel, and answers to an input too. Cells run after a _Stop_ whose fate is not known wait
   until it is.
+- A _Stop_ that failed, with the kernel restarted since, is said to be unknown: it was said not to be
+  made, although it may have been.
 - An answer that comes late does not bring back the outputs of an earlier run, nor those the user
   cleared, in the notebooks whose outputs the page writes.
 - A cell keeps its outputs and number until the kernel was given it, also when that fails.
@@ -71,14 +87,42 @@
   asked for, nor is it lost when the next run of the cell fails before the kernel has it.
 - A page that was not connected while a cell ran again shows the new outputs. It showed none, and wrote
   them a second time in the notebook, when the cell printed text before and after.
-- With `outputRecovery`, a page writes the outputs of a run only when the server says that it is the last
-  one of the cell, and nobody changed the cell since the page asked nor cleared it since the run started.
-  What several pages wrote, at the same time or while one was not connected, is there once in the end as
-  long as a page is open that saw the run. See the README for what is not covered.
+- The `outputRecovery` setting and its route are gone. Only the server writes the outputs of a shared
+  notebook. A page that does not get them says so under the cell, also when the cell shows those of an
+  older run with the same number, and offers to show them. It tells those that the notebook on the
+  server has from those that are only in the results, and from those that are not kept any more. The
+  server names the last run of each cell in the state of the document, with the last of its outputs: what
+  a page has of a run is known, also when somebody or the code cleared it.
+- _Put in the cell_ asks the server first, and puts nothing over the outputs of a later run, however long
+  the dialog was open. Saved results loaded without a clean shutdown record stay available for
+  viewing only. This includes results from versions without that record.
+- A busy or read-only Loro index no longer turns a completed file operation into an error.
+  Rooms cannot save to affected paths while the index changes are pending.
+  The page retries busy index lookups. An index that is corrupt or unwritable at startup
+  falls back to temporary IDs and the server logs its path.
+- Slow result writes no longer abort server shutdown. Each server has its own open marker.
+  Results are still saved when marker locking is unavailable. A later shutdown of another
+  server cannot clear a recorded view-only cutoff.
+  A damaged history row restricts results loaded at startup without affecting later runs
+  once the history has been repaired. The result dialog identifies view-only outputs upfront.
+- Results are kept for as long as `result_lifetime` says also when the clock of the server is set.
+- A run that began and ended between two looks at the queue is noticed, also when the next one takes
+  long, the server cannot be reached at that moment, the page is just opened, or the kernel was
+  restarted since. The queue tells for that how many requests it got (`accepted`, `last_seq`).
+- A page of a notebook that is not shared does not take the outputs of before a restart for those of a
+  later run with the same number, and does not show a cell as running when a later run of it ended.
+- Cells keep their outputs and numbers when no kernel is chosen for them. They were cleared, for everyone.
+- The same output twice in a row is twice in the notebook. The second one was left out.
 - Outputs that come before others, or are added to one that is not the last, show where they are. The
   page had them in another order than the notebook, or did not show them.
+- Two streams of the same name in a row show as one, and stay as they are in the notebook. JupyterLab
+  wrote the text of the second one into the first as well, for everyone, and showed nothing when one of
+  the two went.
 - A run that ended is not shown as running again, with what was cleared of it, when an older answer
-  about the queue comes last.
+  about the queue comes last, also when another page restarted the kernel in between.
+- When the answer to a _Stop_ was lost, and the server does not remember it any more, the page does not
+  tell a number of cells that may be too small, nor that any was taken out or that none waits when
+  nothing shows it.
 - In a notebook that is not shared, a result is asked for again when the server cannot be reached or
   fails, and one that comes late does not replace the outputs of the run that the page shows.
 - Cells that were queued are not said to be refused, nor one that was taken out to be still there, when
@@ -87,17 +131,21 @@
 - The results of the other cells come when the server fails to give some. One that it fails to give 10
   times is left there, and the cell says so.
 - `max_operations` has to be at least 2.
+- A list of 500 cells that were edited while they wait is not longer than 256 KiB.
 - A cell of a Loro notebook that ran before is shown as running, `[*]`, when it runs again.
 - A copy made while a cell runs does not say that its own cell runs.
 - After an interrupt, the cells behind do not run even if the reply of the kernel is lost.
 - A cell that is twice in one batch ends twice.
 - The server does not keep the code of the requests that ended, finds a few results among many without
   going through them all, and applies the same limits to the results after a restart.
+- A notebook of the Loro backend that was read while the server saved it has what was saved. Jupyter
+  Server took the half that was written for a damaged file, and put the one of before the save back,
+  or none. The saved file gets its name again. One that somebody changed, replaced or deleted
+  meanwhile stays as it is.
 - The `lab` extra no longer installs `jupyter-docprovider` and `jupyter-server-ydoc`, which only the
   Yjs backend needs: they are in the `yjs` extra.
 - The Loro snapshots and history are readable by their owner only.
-- The version is 0.4.0. The routes under `/api/kernels` (`execute`, `requests`, `input`) are
-  deprecated.
+- The routes under `/api/kernels` (`execute`, `requests`, `input`) are deprecated.
 - The `kernel_error` of the execution events holds the names of the errors, not their messages.
 - The execution routes check the `kernels` and `contents` rights, and that the notebook runs on the
   kernel. A kernel of another server (`server` in the body) is refused.

@@ -137,8 +137,7 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
       return false;
     }
     if (!sessionContext) {
-      clearExecution(options);
-      return true;
+      return false;
     }
     const code = sharedModel.getSource();
     /*
@@ -200,8 +199,9 @@ export class NotebookCellServerExecutor implements INotebookCellExecutor {
       return;
     }
     if (sessionContext.hasNoKernel) {
-      runs.forEach(run => clearExecution(run.options));
-      answer(true);
+      // The user chose none. JupyterLab clears the cells then: here they keep
+      // what they show until the kernel has them, and nothing was asked of it.
+      answer(false);
       return;
     }
     // A kernel started for them needs none of the empty ones either.

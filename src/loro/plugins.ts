@@ -89,9 +89,46 @@ export function registerLoroCursors(
   });
 }
 
+/** JupyterLab displays only the first 140 UTF-16 code units, even in history. */
+function notebookNotice(path: string, message: string): string {
+  const shorten = (text: string, limit: number): string => {
+    if (text.length <= limit) {
+      return text;
+    }
+    let prefix = '';
+    for (const character of text) {
+      if (prefix.length + character.length >= limit) {
+        break;
+      }
+      prefix += character;
+    }
+    return prefix + '…';
+  };
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const advice = shorten(message, 120);
+  return `${advice} (${shorten(name, 140 - advice.length - 3)})`;
+}
+
+export function notifySaveFailed(path: string): void {
+  Notification.error(
+    notebookNotice(
+      path,
+      'Save failed. Keep this page open and copy unsaved edits. ' +
+        'Check for deletion, disk space and write permissions.'
+    ),
+    { autoClose: false }
+  );
+}
+
 /** Say that a page is not part of its notebook any more, until it is reloaded. */
 export function notifyClosed(path: string, reason: string): void {
-  Notification.error(`${path} is disconnected. ${reason}`, {
+  // The server knows whether offline edits were merged. Only the generic
+  // refusal from loro-sync needs recovery instructions here.
+  const message =
+    reason === 'invalid room'
+      ? 'Copy any unsaved edits before reloading this page. Disconnected (invalid room).'
+      : `Disconnected. ${reason}`.trim();
+  Notification.error(notebookNotice(path, message), {
     autoClose: false,
     actions: [
       { label: 'Reload the page', callback: () => window.location.reload() }
@@ -211,6 +248,7 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
         return users.identity;
       },
       makeRequest: ServerConnection.makeRequest,
+      onSaveFailed: notifySaveFailed,
       onClosed: notifyClosed
     });
     registry.register(LORO_CONTENT_PROVIDER_ID, provider);

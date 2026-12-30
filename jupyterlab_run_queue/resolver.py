@@ -34,6 +34,11 @@ BACKENDS = (BACKEND_LORO, BACKEND_YJS)
 YJS_ROOM_PREFIX = "json:notebook:"
 
 
+def last_run_key(cell_id: str) -> str:
+    """Where the state of a document names the last request written into a cell."""
+    return f"jupyterlab_run_queue:{cell_id}"
+
+
 class CellHandle(t.Protocol):
     """The code cell an execution writes into.
 
@@ -78,6 +83,11 @@ class CellHandle(t.Protocol):
     def set_execution_state(self, state: str) -> None:
         """`running` or `idle`."""
 
+    def set_last_run(self, request_id: str) -> None:
+        """Say in the state of the document, which is not in the file, that the
+        cell has the outputs of this request: a page that has the one has the
+        others too."""
+
     def set_metadata(self, key: str, value: t.Any) -> None: ...
 
     def delete_metadata(self, key: str) -> None:
@@ -112,12 +122,21 @@ class DocumentResolver(t.Protocol):
             KeyError: the cell is not a code cell.
         """
 
+    async def last_runs(
+        self, document_id: str, cell_ids: t.Iterable[str]
+    ) -> dict[str, t.Any] | None:
+        """The last request written into each cell, as the document says; None
+        when it is not open."""
+
 
 class YCellHandle:
     """A code cell of a ``jupyter_ydoc`` notebook."""
 
-    def __init__(self, ycell: t.Any, cell_id: str = "", document_id: str = ""):
+    def __init__(
+        self, ycell: t.Any, cell_id: str = "", document_id: str = "", state: t.Any = None
+    ):
         self._ycell = ycell
+        self._state = state
         self.cell_id = cell_id
         self.document_id = document_id
 
@@ -202,6 +221,10 @@ class YCellHandle:
     def set_execution_state(self, state: str) -> None:
         self._ycell["execution_state"] = state
 
+    def set_last_run(self, request_id: str) -> None:
+        if self._state is not None:
+            self._state[last_run_key(self.cell_id)] = request_id
+
     def set_metadata(self, key: str, value: t.Any) -> None:
         self._ycell["metadata"][key] = value
 
@@ -232,6 +255,14 @@ class YjsDocumentResolver:
 
     def __init__(self, ydoc_extension: jupyter_server_ydoc.app.YDocExtension):
         self._ydoc = ydoc_extension
+
+    async def last_runs(
+        self, document_id: str, cell_ids: t.Iterable[str]
+    ) -> dict[str, t.Any] | None:
+        document = await self._ydoc.get_document(room_id=document_id, copy=False)
+        if document is None:
+            return None
+        return {cell_id: document.ystate.get(last_run_key(cell_id)) for cell_id in cell_ids}
 
     async def get_cell(
         self,
@@ -286,4 +317,4 @@ class YjsDocumentResolver:
             raise KeyError(
                 msg,
             )
-        return YCellHandle(ycell, cell_id, document_id or "")
+        return YCellHandle(ycell, cell_id, document_id or "", candidate.ystate)
