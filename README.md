@@ -97,14 +97,39 @@ too. Jupyter Notebook 7 was not tested.
 
 ## Install
 
-From a checkout, with Node.js installed:
+Choose one of the following methods in the Python environment where you run JupyterLab.
+
+### Latest development version from GitHub
+
+Install the latest commit pushed to `feat/server-side-run-queue`. You need Git
+and Node.js. pip checks out the branch in a temporary directory and builds the
+extension for you.
 
 ```bash
-pip install ".[lab]"
+python -m pip install --upgrade "git+https://github.com/hashimoto-koh/jupyterlab-run-queue.git@feat/server-side-run-queue"
 ```
 
-This brings JupyterLab. Where it is already installed, and for API-only use, `pip install .` is
-enough. A wheel made with `python -m build` installs without Node.js.
+If the branch has new commits with the same package version, pip may skip the
+update. To reinstall just the extension with your existing dependencies, replace
+`--upgrade` with `--force-reinstall --no-deps`.
+
+### From a prebuilt wheel
+
+Run this command in the folder containing the wheel. You need neither Git nor Node.js.
+
+```bash
+python -m pip install ./jupyterlab_run_queue-1.0.0+1-py3-none-any.whl
+```
+
+### From a local checkout
+
+With Node.js installed, run this command from the repository root.
+
+```bash
+python -m pip install .
+```
+
+### After installation
 
 Both extensions are enabled by the installation. Restart the server, reload the page, and check with
 `jupyter server extension list` and `jupyter labextension list`. To turn the extension off without
