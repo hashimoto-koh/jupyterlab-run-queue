@@ -4,7 +4,84 @@ Queue cells on the Jupyter server and decide which ones run next. Once the serve
 has accepted the cells, you can close the browser and later open the notebook on
 another device to check the outputs and manage the remaining queue.
 
-> **Status: in development, not released.** The package is on neither PyPI nor npm.
+Development takes place on [`feat/server-side-run-queue`](https://github.com/hashimoto-koh/jupyterlab-run-queue/tree/feat/server-side-run-queue).
+One Python package installs both the server and JupyterLab extensions.
+This fork has not been published to PyPI or npm.
+
+[Install](#install) · [Try it](#try-it) · [Manage the queue](#the-run-queue-panel) ·
+[Choose how notebooks are saved](#the-notebook-file) · [Troubleshoot](#troubleshoot)
+
+## Install
+
+Run this in the Python environment that starts JupyterLab. You need Python 3.11
+or later, JupyterLab 4.7 or later in the 4.x series, Git and Node.js.
+
+```bash
+pip install "git+https://github.com/hashimoto-koh/jupyterlab-run-queue.git@feat/server-side-run-queue"
+```
+
+Keep `@feat/server-side-run-queue` in the URL to install the latest Run Queue
+commit. Omitting it selects the repository's default branch, `main`, which
+still contains the upstream package. Pip checks out the branch in a temporary
+directory and builds the extension for you.
+
+If you use `jupyter-server-nbmodel` or `jupyterlab-cell-queue`, see
+[Compatibility with other extensions](#compatibility-with-other-extensions)
+before switching.
+
+### After installation
+
+1. Save your work and let running and queued cells finish. Restart the **Jupyter
+   Server** that serves your notebook. Check the port in the startup log if you
+   run more than one server.
+2. Reload each open JupyterLab browser tab. If a tab still shows the previous
+   behavior, use **Ctrl+Shift+R** (**Cmd+Shift+R** on macOS) to reload it.
+3. Open a notebook and choose **Show Run Queue** in the command palette.
+   You can also open **Run Queue** from the right sidebar.
+
+**By default, the server saves the notebook file even when JupyterLab's
+Autosave Documents is off.** To keep changes in a recovery draft until you
+choose Save, select **Settings → Settings Editor → JupyterLab Run Queue →
+Notebook saving → Manual save** and restart Jupyter Server. See
+[Manual save and recovery drafts](#manual-save-and-recovery-drafts).
+
+### Update an existing installation
+
+To upgrade to a newer package version, add `--upgrade` to the install command.
+The branch can also receive fixes without a version change. For example, the
+fix for the unsaved dot on notebook tabs came **after** the `v1.0.0+5` tag,
+but both builds report `1.0.0+5`. If you already have that version and its
+dependencies, use this command to reinstall just the extension from the branch.
+
+```bash
+pip install --force-reinstall --no-deps "git+https://github.com/hashimoto-koh/jupyterlab-run-queue.git@feat/server-side-run-queue"
+```
+
+Repeat the [restart and reload steps](#after-installation). See the
+[changelog](CHANGELOG.md) for changes since the last tag.
+
+### From a prebuilt wheel
+
+A prebuilt wheel requires neither Git nor Node.js. Run this command in the
+directory containing your wheel, using its actual filename. For fixes made
+after a tag, use a wheel built from the updated branch.
+
+```bash
+pip install ./jupyterlab_run_queue-1.0.0+5-py3-none-any.whl
+```
+
+### From a local checkout
+
+With Node.js installed, run the following commands from the repository root.
+
+```bash
+git switch feat/server-side-run-queue
+pip install .
+```
+
+If you have built an earlier checkout in the same directory, run `jlpm install`
+and `jlpm build:prod` before `pip install .` to refresh the bundled frontend.
+Follow the same [restart and reload steps](#after-installation).
 
 ## Why this project exists
 
@@ -38,25 +115,34 @@ confirms the removal, you can close the tab. If training finishes successfully,
 the save cell runs next, even if no browser is connected. The same server and
 kernel must stay running.
 
-Install the single Python package `jupyterlab-run-queue` to get both the server
-extension (`jupyterlab_run_queue`) and the JupyterLab extension (`jupyterlab-run-queue`).
-If you already use either upstream extension, see [Beside other extensions](#beside-other-extensions)
-before switching. This fork is independently maintained and is not endorsed by
-either upstream project. [UPSTREAM.md](UPSTREAM.md) records the revisions, credits,
-and licenses.
+This fork is independently maintained and is not endorsed by either upstream
+project. [UPSTREAM.md](UPSTREAM.md) records the revisions, credits and licenses.
 
 ## Try it
 
-After [installation](#install), run the snippet below in JupyterLab and reload the page.
-The numbers keep coming.
+In a new Python notebook, put these snippets in **two separate cells**.
 
-```py
+```python
 import time
 
-for i in range(1, 1000):
-    print(i)
+for i in range(30):
+    print(i, flush=True)
     time.sleep(1)
 ```
+
+```python
+print("The second cell ran.")
+```
+
+Choose **Run All**. While the first cell counts, the second shows `[*]` and
+a blue **Queued** badge with a clock. Wait for the status bar to show
+`Run Queue: 1 running, 1 queued`. Reload the page or reopen the same notebook
+on another device connected to the same server. The count continues and the
+second cell runs when the first finishes.
+
+To test cancellation, run both cells again and click **Remove** beside the
+waiting cell in **Run Queue**. The first cell keeps counting. The second
+cell keeps its previous output and execution number.
 
 Streaming outputs also work with `tqdm`, whose progress bar overwrites its line
 instead of printing one line per update.
@@ -81,9 +167,9 @@ for i in tqdm(range(100)):
   one put in its place, and follows it when it is renamed. Cells are not queued without it.
 - With the Yjs backend (see below): `jupyter-collaboration`.
 
-What it was tested with, on Linux with Chromium. Other versions may work.
+The following configurations were tested on Linux with Chromium.
 
-| | |
+| Component | Tested versions |
 | --- | --- |
 | Python, JupyterLab, Jupyter Server | 3.12, 4.7.0, 2.21.3 |
 | Loro | `loro` 1.21.3, `loro-sync` 2.2.2, `nbmodel` 2.1.3 |
@@ -92,59 +178,10 @@ What it was tested with, on Linux with Chromium. Other versions may work.
 | Widgets | ipywidgets 8.1.9 |
 | Other extensions | `jupyterlab-execute-time` 3.4.0, `jupyterlab-cell-flash` 0.4.0, `jupyterlab-freeze` 0.1.2, `jupyterlab-unfold` 0.3.4 |
 
-It goes by the messages of the kernel and sends it no code of its own, so other kernels should work
-too. Jupyter Notebook 7 was not tested.
+Run Queue uses Jupyter kernel messages without injecting language-specific code.
+Other kernels may also work. Jupyter Notebook 7 has not been tested.
 
-## Install
-
-Choose one of the following methods in the Python environment where you run JupyterLab.
-
-### Latest development version from GitHub
-
-Install the latest commit pushed to `feat/server-side-run-queue`. You need Git
-and Node.js. pip checks out the branch in a temporary directory and builds the
-extension for you.
-
-```bash
-python -m pip install --upgrade "git+https://github.com/hashimoto-koh/jupyterlab-run-queue.git@feat/server-side-run-queue"
-```
-
-If the branch has new commits with the same package version, pip may skip the
-update. To reinstall just the extension with your existing dependencies, replace
-`--upgrade` with `--force-reinstall --no-deps`.
-
-### From a prebuilt wheel
-
-Run this command in the folder containing the wheel. You need neither Git nor Node.js.
-
-```bash
-python -m pip install ./jupyterlab_run_queue-1.0.0+5-py3-none-any.whl
-```
-
-### From a local checkout
-
-With Node.js installed, run this command from the repository root.
-
-```bash
-python -m pip install .
-```
-
-### After installation
-
-**Restart the Jupyter Server that serves your notebook, then reload the page.**
-Save your work and let running jobs finish first. Restarting a kernel or refreshing
-a tab alone cannot load the new server extension. If you run several Jupyter
-servers, each needs a restart to pick up the installation.
-
-Check the [server and frontend extensions](#troubleshoot) if the Run Queue panel
-is missing. To turn the extension off without removing it, and on again:
-
-```bash
-jupyter labextension disable jupyterlab-run-queue
-jupyter labextension enable jupyterlab-run-queue
-```
-
-### Beside other extensions
+## Compatibility with other extensions
 
 Only one extension can execute the cells. Installing this one disables the JupyterLab
 extensions of `jupyter-server-nbmodel` and `jupyterlab-cell-queue`, and JupyterLab's own
@@ -159,7 +196,9 @@ a cell shows this command instead.
 jupyter server extension disable jupyter_server_nbmodel
 ```
 
-Uninstalling or disabling this package gives JupyterLab its own executor back.
+To temporarily disable the frontend, run `jupyter labextension disable jupyterlab-run-queue`
+and reload JupyterLab. Run `jupyter labextension enable jupyterlab-run-queue` and
+reload to enable it again.
 
 With `jupyterlab-freeze`, a frozen cell is not run and keeps its outputs, as in JupyterLab. Without
 that extension a cell that was frozen runs.
@@ -184,9 +223,10 @@ There is nothing to move: its queue lived in the page. The commands have other n
 
 ### Renamed and replaced notebooks
 
-A notebook is known by its file id. The id follows a rename made in JupyterLab, of the notebook or of
-its folder. A file that is overwritten outside JupyterLab keeps the id: it is taken for the same
-notebook, and the changes are merged into the open room.
+Run Queue tracks notebooks by file ID across renames in JupyterLab, including
+folder renames. Replacing a file outside JupyterLab at the same path keeps the
+ID. In server autosave mode, Loro merges external changes into the open room.
+In manual mode, an external change can [block saving a draft](#manual-save-and-recovery-drafts).
 
 If the file id extension was disabled, running a cell says so and queues nothing: a notebook would be
 known by its path only, and the one that takes its place would get its outputs and its results. Run
@@ -199,9 +239,9 @@ Use [manual save](#manual-save-and-recovery-drafts) to keep a recovery draft ins
 
 Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row.
 
-- **When the page can be closed.** The status bar shows `Run Queue:` with the cells that run and
-  wait. While it says *being sent*, the server does not have every cell yet, and closing the page
-  asks for a confirmation. After that the cells run without it.
+- **When the page can be closed.** Keep the page open while the status bar
+  says *being sent* or *not confirmed*. Once the server has accepted the cells,
+  they can run with the page closed. Keep Jupyter Server and the kernel running.
 - **Waiting cells** show `[*]` and a blue *Queued* badge with a clock. Their previous
   outputs and execution counts stay in the notebook until execution starts. Removing a
   waiting cell from the queue reveals its previous number or an empty prompt.
@@ -284,9 +324,10 @@ Current Cell*, interrupts the kernel or shuts it down; so does whoever runs the 
 | The queue, and an input that is waited for | Memory of the server | Until the server stops |
 | Snapshots and history of the Loro rooms | `loro_snapshot_dir`, readable by their owner only | Snapshots and manual-mode drafts stay. History lasts as long as the results |
 
-**The outputs are on disk twice**, in the notebook and in the results: clearing the outputs of a cell
-does not delete its result. Stop the server and delete `results_dir` to be rid of them, or lower
-`result_lifetime`.
+**Results are stored separately from the notebook.** In manual mode, new outputs
+can be in the shared draft and the results while the original file still has
+the previous outputs. Clearing a cell's outputs or discarding a draft does not
+delete its execution result. See `result_lifetime` and `results_dir` under [Settings](#settings).
 
 **When the server stops**, the cells that wait do not run, and the one that ran is said to be lost.
 Results already saved can still be seen, under the cell or in the panel, whatever kernel they came
@@ -399,7 +440,7 @@ The notebook a cell writes its outputs into is a shared document. Two backends h
 | | `loro` (default) | `yjs` |
 | --- | --- | --- |
 | Rooms hosted by | this extension | `jupyter-collaboration` (`jupyter_server_ydoc`), which must be installed |
-| Install | `pip install .` | `pip install ".[yjs]"` |
+| Install from a local checkout | `pip install .` | `pip install ".[yjs]"` |
 | Room of a notebook | `PUT /api/loro/session/{path}` | `PUT /api/collaboration/session/{path}` |
 | WebSocket | `/api/loro/ws/notebook/{roomId}` | `/api/collaboration/room/{format}:{type}:{fileId}` |
 
@@ -477,6 +518,9 @@ To configure the server default, start JupyterLab with
 c.RunQueueApp.loro_save_mode = "manual"
 ```
 
+- The **●** on the notebook tab indicates unsaved changes. It clears after
+  the server confirms a save if no further changes are pending. If it stays
+  visible after an update, see [Troubleshoot](#the-unsaved-dot-stays-after-save).
 - **Draft · Manual save** means the server has kept changes separately from
   the file. Reopening the notebook resumes the shared draft, including outputs
   produced after all browsers closed. Closing a tab with **Keep draft and close**
@@ -613,7 +657,8 @@ With `loro`:
   WebSocket. Its shared model is a `LoroNotebook` of
   [`@datalayer/nbmodel/jupyter`](https://github.com/datalayer/nbmodel/blob/main/docs/docs/jupyter.md),
   on which JupyterLab's notebook and cell models run unchanged. The content does not
-  come through the contents API, and saving sends nothing: the server saves the room.
+  come through the contents API. Save sends the room ID and the current Loro
+  version to the server, which writes the live room to the notebook file.
 - The editor of a cell is bound to the cell's Loro text: what is typed is sent as text
   splices, and what the others type arrives as editor changes. Their carets and
   selections show in the editor, with their name and color.
@@ -664,15 +709,28 @@ changed, and they are back with `yjs`.
 
 ## Uninstall
 
-To remove the extension, execute:
+Save any drafts you want in the original files before uninstalling.
 
 ```bash
-pip uninstall jupyterlab_run_queue
+pip uninstall jupyterlab-run-queue
 ```
 
-The results and the Loro snapshots stay in Jupyter's data directory (`jupyter --data-dir`).
+By default, execution results, snapshots and recovery drafts remain in Jupyter's
+data directory (`jupyter --data-dir`).
 
 ## Troubleshoot
+
+### The unsaved dot stays after Save
+
+Check the line below the notebook toolbar. **Draft · Manual save** means the
+draft still differs from the file. If saving failed or the file changed outside
+JupyterLab, keep the page open and [protect your edits](#manual-save-and-recovery-drafts).
+
+If the line says **Manual save** and you have confirmed that the file contains
+your changes, reload the affected tab with **Ctrl+Shift+R** or **Cmd+Shift+R**
+on macOS. A tab left open during a server restart can keep running the old
+frontend. If you installed the `v1.0.0+5` tag, [update from the branch](#update-an-existing-installation)
+to get the fix for tabs customized by other extensions.
 
 ### A notebook opens as text
 
@@ -823,152 +881,88 @@ longer uses them, and a later version will remove them.
 
 ### Development install
 
-Note: You will need NodeJS to build the extension package.
-
-The `jlpm` command is JupyterLab's pinned version of
-[yarn](https://yarnpkg.com/) that is installed with JupyterLab. You may use
-`yarn` or `npm` in lieu of `jlpm` below.
+Use a separate Python environment with JupyterLab 4.7 and Node.js installed.
+JupyterLab provides `jlpm`, its pinned version of Yarn. Skip the clone step
+if you already have a checkout of the development branch.
 
 ```bash
-# Clone the repo to your local environment
-# Change directory to the jupyterlab_run_queue directory
-# Install package in development mode
-pip install -e ".[test]"
-# Link your development version of the extension with JupyterLab
-jupyter labextension develop . --overwrite
-# Server extension must be manually installed in develop mode
-jupyter server extension enable jupyterlab_run_queue
-# Rebuild extension Typescript source after making changes
+git clone --branch feat/server-side-run-queue https://github.com/hashimoto-koh/jupyterlab-run-queue.git
+cd jupyterlab-run-queue
+```
+
+Run the following commands from the repository root.
+
+```bash
+pip install -e ".[test,lint]"
+jlpm install
 jlpm build
+jupyter labextension develop . --overwrite
+jupyter server extension list
+jupyter labextension list
 ```
 
-You can watch the source directory and run JupyterLab at the same time in different terminals to watch for changes in the extension's source and automatically rebuild the extension.
+Check for `jupyterlab_run_queue` in the server list and `jupyterlab-run-queue`
+in the frontend list. If the server extension is disabled, run
+`jupyter server extension enable --sys-prefix jupyterlab_run_queue`.
+After reinstalling the Python package, restore the frontend link with
+`jupyter labextension develop . --overwrite`.
 
-```bash
-# Watch the source directory in one terminal, automatically rebuilding when needed
-jlpm watch
-# Run JupyterLab in another terminal
-jupyter lab --autoreload
-```
+For live development, run `jlpm watch` in one terminal and
+`jupyter lab --autoreload` in another. Reload the browser after a frontend
+rebuild. Use disposable notebooks because restarting the server stops the queue.
 
-With the watch command running, every saved change will immediately be built locally and available in your running JupyterLab. Refresh JupyterLab to load the change in your browser (you may need to wait several seconds for the extension to be rebuilt).
-
-By default, the `jlpm build` command generates the source maps for this extension to make it easier to debug using the browser dev tools. To also generate source maps for the JupyterLab core extensions, you can run the following command:
-
-```bash
-jupyter lab build --minimize=False
-```
-
-### Development uninstall
-
-```bash
-# Server extension must be manually disabled in develop mode
-jupyter server extension disable jupyterlab_run_queue
-pip uninstall jupyterlab_run_queue
-```
-
-In development mode, you will also need to remove the symlink created by `jupyter labextension develop`
-command. To find its location, you can run `jupyter labextension list` to figure out where the `labextensions`
-folder is located. Then you can remove the symlink named `jupyterlab-run-queue` within that folder.
+`jlpm build` generates source maps for the extension. To include JupyterLab
+core source maps, run `jupyter lab build --minimize=False`.
 
 ### Testing the extension
 
-#### Server tests
+Run the Python and frontend tests from the repository root.
 
-This extension is using [Pytest](https://docs.pytest.org/) for Python code testing.
-
-Install test dependencies (needed only once):
-
-```sh
-pip install -e ".[test]"
-# Each time you install the Python package, you need to restore the front-end extension link
-jupyter labextension develop . --overwrite
-```
-
-To execute them, run:
-
-```sh
-pytest
-```
-
-#### Frontend tests
-
-This extension is using [Jest](https://jestjs.io/) for JavaScript code testing.
-
-To execute them, execute:
-
-```sh
-jlpm
+```bash
+python -m pytest
 jlpm test
+jlpm lint:check
+jlpm build:prod
 ```
 
-#### Integration tests
-
-This extension uses [Playwright](https://playwright.dev/docs/intro) for the integration tests (aka user level tests).
-More precisely, the JupyterLab helper [Galata](https://github.com/jupyterlab/jupyterlab/tree/master/galata) is used to handle testing the extension in JupyterLab.
-
-More information are provided within the [ui-tests](./ui-tests/README.md) README.
-
-### Manual testing
+For focused checks, select the tests for the queue API, save settings or
+legacy execution endpoint. The project-wide coverage threshold applies to
+the full suite, so a subset can miss it even when every selected test passes.
 
 ```bash
-# Terminal 1.
-# You can also invoke `make jupyter-server`
-jupyter server --port 8888 --autoreload --ServerApp.disable_check_xsrf=True --IdentityProvider.token= --ServerApp.port_retries=0
+python -m pytest jupyterlab_run_queue/tests/test_queue_api.py jupyterlab_run_queue/tests/test_lab_settings.py
+python -m pytest jupyterlab_run_queue/tests/test_handlers.py -k test_post_execute
 ```
 
-```bash
-# Terminal 2.
-KERNEL=$(curl -X POST http://localhost:8888/api/kernels)
-echo $KERNEL
-
-KERNEL_ID=$(echo $KERNEL | jq --raw-output '.id')
-echo $KERNEL_ID
-
-RESPONSE=$(curl --include http://localhost:8888/api/kernels/$KERNEL_ID/execute -d "{ \"code\": \"print('1+1')\" }")
-echo $RESPONSE
-
-RESULT_PATH=$(echo $RESPONSE | grep -oP 'Location:\s*\K[^ ]+' | tr -d '\r\n')
-echo $RESULT_PATH
-
-URL="http://localhost:8888${RESULT_PATH}"
-echo $URL
-
-curl "$URL"
-# {"status": "ok", "execution_count": 1, "outputs": "[{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": \"1+1\\n\"}]"}
-```
-
-### Running Tests
-
-Install dependencies:
+For longer randomized tests or to replay a specific seed, use the following commands.
 
 ```bash
-pip install -e ".[test]"
-```
-
-To run the python tests, use:
-
-```bash
-pytest
-
-# To test a specific file
-pytest jupyterlab_run_queue/tests/test_handlers.py
-
-# To run a specific test
-pytest jupyterlab_run_queue/tests/test_handlers.py -k "test_post_execute"
-
-# To play more of the random stories: on the queue, on a kernel, and on pages
-RUN_QUEUE_SEEDS=5000 RUN_QUEUE_API_SEEDS=20 pytest jupyterlab_run_queue/tests/test_random_operations.py
+RUN_QUEUE_SEEDS=5000 RUN_QUEUE_API_SEEDS=20 python -m pytest jupyterlab_run_queue/tests/test_random_operations.py
 SEEDS=1000 jlpm jest --coverage=false random
-# To play one again, with what happened in it
 SEED=17 jlpm jest --coverage=false randomOutputs
 ```
 
-### Development uninstall
+See [UI tests](ui-tests/README.md) for Playwright and Galata setup. After
+installing the UI test dependencies and browser, run the manual save tests
+on their own test server.
 
 ```bash
-pip uninstall jupyterlab_run_queue
+cd ui-tests
+JUPYTER_UI_TEST_DRAFTS=1 jlpm playwright test drafts.spec.ts
 ```
+
+For a manual check, follow [Try it](#try-it) with the default save mode.
+Then switch to [Manual save](#manual-save-and-recovery-drafts), restart the
+server and repeat. Verify that the original file stays unchanged until Save,
+the tab's dot disappears after Save, and another edit brings it back.
+
+### Development uninstall
+
+Run `jupyter labextension list` to locate the development link. Remove the
+`jupyterlab-run-queue` symlink created by `jupyter labextension develop`.
+If you enabled the server extension manually, run
+`jupyter server extension disable --sys-prefix jupyterlab_run_queue`.
+Then follow [Uninstall](#uninstall).
 
 ### Packaging the extension
 
