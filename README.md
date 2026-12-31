@@ -118,7 +118,7 @@ update. To reinstall just the extension with your existing dependencies, replace
 Run this command in the folder containing the wheel. You need neither Git nor Node.js.
 
 ```bash
-python -m pip install ./jupyterlab_run_queue-1.0.0+2-py3-none-any.whl
+python -m pip install ./jupyterlab_run_queue-1.0.0+3-py3-none-any.whl
 ```
 
 ### From a local checkout

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0+3
 
 - Show `[*]` and a blue _Queued_ badge with a clock on waiting cells. Keep the
   previous execution count and outputs intact until the cell starts.
