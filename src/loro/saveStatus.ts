@@ -61,10 +61,12 @@ export function followSaving(
     }
     changed = dirty;
     const title = panel.title;
-    if (dirty !== title.className.includes('jp-mod-dirty')) {
+    // Other tab extensions can move the dirty class to the first position.
+    const classes = title.className.split(/\s+/).filter(Boolean);
+    if (dirty !== classes.includes('jp-mod-dirty')) {
       title.className = dirty
-        ? title.className + ' jp-mod-dirty'
-        : title.className.replace(' jp-mod-dirty', '');
+        ? [...classes, 'jp-mod-dirty'].join(' ')
+        : classes.filter(name => name !== 'jp-mod-dirty').join(' ');
     }
   };
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Clear the unsaved dot after a successful manual save even when another
+  extension has reordered the notebook tab's CSS classes.
+
 ## 1.0.0+5
 
 - Choose **Manual save**, **Server autosave** or **Use server setting** in

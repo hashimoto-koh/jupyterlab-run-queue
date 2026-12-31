@@ -74,6 +74,40 @@ test.describe('shared recovery drafts', () => {
     'Needs the manual save policy'
   );
 
+  test('Save clears the dot even if another extension reordered the tab classes', async ({
+    browser,
+    notebook
+  }) => {
+    await notebook.create({ A: 'original' });
+    const device = await Device.open(browser, notebook);
+    await expect(status(device)).toHaveText(/Manual save/, POLL);
+    const tab = device.page.locator('.lm-TabBar-tab', {
+      hasText: 'test.ipynb'
+    });
+    await device.setSource(0, 'edited');
+    await expect(tab).toHaveClass(/\bjp-mod-dirty\b/);
+    // Tab extensions can trim the leading whitespace while the tab is inactive.
+    await device.page.evaluate(() => {
+      const title = (window as any).jupyterapp.shell.currentWidget.title;
+      const classes = title.className.split(/\s+/).filter(Boolean);
+      title.className = [
+        'jp-mod-dirty',
+        ...classes.filter((name: string) => name !== 'jp-mod-dirty'),
+        'other-tab-decoration'
+      ].join(' ');
+    });
+    await device.command('docmanager:save');
+    await expect
+      .poll(async () => (await notebook.cells())[0].source, POLL)
+      .toBe('edited');
+    await expect(status(device)).toHaveText('Manual save', POLL);
+    await expect(tab).not.toHaveClass(/\bjp-mod-dirty\b/);
+    await expect(tab).toHaveClass(/\bother-tab-decoration\b/);
+    await device.setSource(0, 'another edit');
+    await expect(tab).toHaveClass(/\bjp-mod-dirty\b/);
+    await device.close();
+  });
+
   test('results survive closing every page without updating the file', async ({
     browser,
     notebook
