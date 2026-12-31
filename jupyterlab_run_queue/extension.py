@@ -89,10 +89,20 @@ class RunQueueApp(ExtensionApp):
         ),
     )
 
+    loro_save_mode = Enum(
+        ["auto", "manual"],
+        default_value="auto",
+        config=True,
+        help=(
+            "Server-wide Loro save policy. 'auto' writes notebooks automatically. "
+            "'manual' saves recovery drafts and writes .ipynb only on explicit Save."
+        ),
+    )
+
     loro_save_delay = Float(
         1.0,
         config=True,
-        help="Seconds of quiet after a change before a Loro room is saved to its notebook file.",
+        help="Seconds of quiet after a change before a Loro notebook or recovery draft is saved.",
     )
 
     loro_file_poll_interval = Float(
@@ -262,6 +272,7 @@ class RunQueueApp(ExtensionApp):
             file_ids,
             snapshot_dir,
             save_delay=self.loro_save_delay,
+            save_mode=self.loro_save_mode,
             file_poll_interval=self.loro_file_poll_interval,
             output_flush_interval=self.loro_output_flush_interval,
             idle_timeout=self.loro_room_idle_timeout,
@@ -366,6 +377,7 @@ class RunQueueApp(ExtensionApp):
         )
         if self.loro_service is not None:
             self.loro_service.is_active = self._execution_stack.is_active
+            self.loro_service.document_busy = self._execution_stack.document_busy
         self.serverapp.event_logger.add_listener(
             schema_id=KERNEL_ACTIONS, listener=self._on_kernel_action
         )

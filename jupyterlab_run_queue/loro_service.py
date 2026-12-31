@@ -53,15 +53,17 @@ from jupyterlab_run_queue.file_ids import (
     notebook_path,
 )
 from jupyterlab_run_queue.log import get_logger
+from jupyterlab_run_queue.loro_drafts import DraftRoomStore, revision
 from jupyterlab_run_queue.loro_history import HistoryFiles, RoomHistory, release_memory
 from jupyterlab_run_queue.loro_store import (
     FILE_ORIGIN,
     ContentsRoomStore,
     merge_notebook,
     normalize_notebook,
+    same_content,
 )
 from jupyterlab_run_queue.resolver import BACKEND_LORO, CellHandle, last_run_key
-from loro import ID, LoroList, LoroMap, LoroText, VersionVector
+from loro import ID, Frontiers, LoroList, LoroMap, LoroText, Ordering, VersionVector
 
 #: Origin of the commits the server makes for an execution.
 SERVER_ORIGIN = "jupyterlab-run-queue"
@@ -616,8 +618,8 @@ class LoroRoomService:
             file id, which follows the notebook when it is renamed; without it
             the room id is made from the path.
         snapshot_dir: the directory of the Loro snapshots.
-        save_delay: seconds of quiet after a change before the notebook file
-            is written.
+        save_mode: "auto" writes the file, "manual" writes recovery drafts.
+        save_delay: seconds of quiet before writing the notebook or draft.
         file_poll_interval: seconds between two checks of the files of the
             live rooms for changes made outside them; 0 only checks when
             the room is saved, and just after.
@@ -638,6 +640,7 @@ class LoroRoomService:
         snapshot_dir: str,
         *,
         save_delay: float = 1.0,
+        save_mode: str = "auto",
         file_poll_interval: float = 1.0,
         output_flush_interval: float = 0.016,
         idle_timeout: float = 60.0,
@@ -650,7 +653,13 @@ class LoroRoomService:
         self._file_id_manager = file_id_manager
         self._warned_no_file_ids = False
         self.file_poll_interval = file_poll_interval
-        self.store = ContentsRoomStore(contents_manager, self.path_of, snapshot_dir)
+        if save_mode not in ("auto", "manual"):
+            raise ValueError("Unknown Loro save mode")
+        self.save_mode = save_mode
+        if save_mode == "manual":
+            snapshot_dir = str(Path(snapshot_dir) / "drafts")
+        store_type = DraftRoomStore if save_mode == "manual" else ContentsRoomStore
+        self.store = store_type(contents_manager, self.path_of, snapshot_dir)
         self.store.merge_live = self._merge_live
         self.store.resolve_load_path = self.require_path
         self.server = NotebookRoomServer(
@@ -659,8 +668,7 @@ class LoroRoomService:
             output_flush_interval=output_flush_interval,
             autosave_delay=save_delay,
             autosave_max_delay=max(10 * save_delay, save_delay),
-            # The notebook file is written at every save: it is what other
-            # tools read.
+            # Account for unpublished changes on every draft flush too.
             canonical_interval=0.0,
             idle_timeout=idle_timeout,
         )
@@ -669,6 +677,7 @@ class LoroRoomService:
         #: Whether an execution request runs in a room: a cell that says it does,
         #: and is not one of them, was left so by a server that stopped, or is
         #: in a copy of the notebook where it runs.
+        self.document_busy: t.Callable[[str], bool] = lambda room_id: False
         self.is_active: t.Callable[[str, str], bool] = lambda request_id, room_id: False
         if history_limit > 0:
             self.server.history = RoomHistory(
@@ -732,7 +741,9 @@ class LoroRoomService:
             return None
         return manager.get_path(room_id) if manager is not None else None
 
-    async def save_room(self, path: str, room_id: str, frontiers: list[ID]) -> None:
+    async def save_room(
+        self, path: str, room_id: str, frontiers: list[ID], *, draft_only: bool = False
+    ) -> None:
         """Wait for the edits preceding Save, then persist the live room."""
         room = self.server.rooms.get((KIND_NOTEBOOK, room_id))
         for attempt in range(101):
@@ -747,6 +758,18 @@ class LoroRoomService:
             await asyncio.sleep(0.05)
         if self.require_path(room_id) != notebook_path(path):
             raise ValueError("The notebook moved")
+        if draft_only and not isinstance(self.store, DraftRoomStore):
+            raise ValueError("Manual saving is not enabled")
+        if not draft_only and isinstance(self.store, DraftRoomStore):
+            # Serialize publication with snapshots. Automatic flushes never publish.
+            async with room._flush_lock:
+                if room.closed:
+                    raise ValueError("Closed notebook")
+                room._drain()
+                self.server.writer(room).flush()
+                await self.store.publish(room_id, notebook_path(path), room.export_canonical())
+                # Stamp the new baseline, including any edits arriving during I/O.
+                room.dirty = room.canonical_dirty = True
         await self.server.flush_room(room)
         state = self.store.states.get(room_id)
         if (
@@ -757,6 +780,75 @@ class LoroRoomService:
             or await self.store.last_modified(state.path) is None
         ):
             raise ValueError("Cannot confirm the notebook save")
+
+    async def discard_draft(self, path: str, room_id: str, frontiers: list[ID]) -> None:
+        """Replace only the confirmed, idle shared draft with the file."""
+        room = self.server.get_room(KIND_NOTEBOOK, room_id)
+        store = self.store
+        if not isinstance(store, DraftRoomStore) or not room:
+            raise ValueError("No open draft")
+        state = store.states[room_id]
+        async with room._flush_lock, state.lock:
+            if self.require_path(room_id) != notebook_path(path):
+                raise ValueError("The notebook moved")
+            incoming, modified = await store.read_current(room_id, state)
+            room._drain()
+            writer = self.server.writer(room)
+            writer.flush()
+            if (
+                room.closed
+                or room.always_on
+                or self.document_busy(room_id)
+                or len(room.connections) > 1
+                or room.doc.cmp_with_frontiers(Frontiers.from_ids(frontiers)) != Ordering.Equal
+            ):
+                raise ValueError("The draft is in use or has changed")
+            self._load_file(room, incoming, modified)
+        await self.server.flush_room(room)
+
+    def _load_file(self, room: Room, incoming: dict, modified: str | None) -> None:
+        """Apply the current file to the shared document, retaining its history."""
+        state = self.store.states[room.id]
+        before = normalize_notebook(room.export_canonical())
+        writer = self.server.writer(room)
+        with writer.transaction(FILE_ORIGIN):
+            merge_notebook(writer.model, before, incoming)
+            for cell in before["cells"]:
+                key = last_run_key(cell["id"])
+                if writer.model.get_state(key):
+                    writer.model.set_state(key, None)
+        state.baseline = revision(incoming)
+        state.base, state.last_modified = incoming, modified
+        state.saved_at = modified
+        state.conflict = state.unpublished = False
+        room.dirty = room.canonical_dirty = True
+
+    async def _check_draft(self, store: DraftRoomStore, room: Room) -> bool:
+        state = store.states[room.id]
+        async with room._flush_lock, state.lock:
+            path = store.path_of(room.id)
+            modified = await store.last_modified(path)
+            if modified is None:
+                state.last_modified = None
+                state.conflict = True
+                return False
+            if modified == state.last_modified and path == state.path:
+                return False
+            incoming, modified = await store.read_current(room.id, state)
+            if room.closed:
+                return False
+            state.path, state.last_modified = path, modified
+            if revision(incoming) == state.baseline:
+                state.base = incoming
+                state.conflict = False
+                return False
+            room._drain()
+            self.server.writer(room).flush()
+            if state.conflict or not same_content(room.export_canonical(), state.base or {}):
+                state.conflict = True
+                return False
+            self._load_file(room, incoming, modified)
+            return True
 
     # -- admission
 
@@ -825,6 +917,9 @@ class LoroRoomService:
     async def check_file(self, room_id: str) -> bool:
         """Merge into a live room what was changed in its file outside it.
         Returns whether there was something to merge."""
+        if isinstance(self.store, DraftRoomStore):
+            room = self.server.get_room(KIND_NOTEBOOK, room_id)
+            return await self._check_draft(self.store, room) if room else False
         incoming = await self.store.external_change(room_id)
         if incoming is None:
             return False

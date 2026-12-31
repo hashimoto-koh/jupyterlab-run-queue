@@ -269,6 +269,10 @@ class FileState:
     written: Written | None = None
     #: The last save, when Jupyter Server undid it: the room is to be saved again.
     undone: Written | None = None
+    #: Manual mode keeps a file revision independent of the recovery snapshot.
+    baseline: str | None = None
+    unpublished: bool = False
+    conflict: bool = False
     #: Held to read or write the file. Jupyter Server writes a notebook in
     #: place, and who reads it half written moves it aside as invalid.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

@@ -30,6 +30,8 @@ if AUTH == "password":
 # So that a few images are enough to have the history of a notebook cut.
 c.RunQueueApp.loro_history_limit = 2 * 1024 * 1024
 c.RunQueueApp.loro_history_lag = 1.0
+if os.environ.get("JUPYTER_UI_TEST_DRAFTS"):
+    c.RunQueueApp.loro_save_mode = "manual"
 
 
 def _tell_the_cuts():

@@ -26,6 +26,14 @@ import { addUndoEvents } from './undoEvents';
 /** The id the notebook widget factory names this provider by. */
 export const LORO_CONTENT_PROVIDER_ID = 'loro';
 
+export interface ISaveStatus {
+  mode: 'auto' | 'manual';
+  pending: boolean;
+  changed: boolean;
+  conflict: boolean;
+  failed: boolean;
+}
+
 /** A notebook opened on its Loro room. */
 interface IOpenNotebook {
   path: string;
@@ -149,7 +157,12 @@ export class LoroContentProvider implements IContentProvider {
         if (!response.ok) {
           break;
         }
-        const { saved } = await response.json();
+        const { saved, conflict } = await response.json();
+        if (conflict) {
+          throw new Error(
+            'The notebook file changed outside Run Queue. Save As to keep the draft separately, or discard the draft to load the file.'
+          );
+        }
         if (!saved || this._find(localPath) !== open) {
           break;
         }
@@ -179,6 +192,46 @@ export class LoroContentProvider implements IContentProvider {
       'api/loro/session',
       ...path.split('/').map(encodeURIComponent)
     );
+  }
+
+  async saveStatus(path: string, roomId: string): Promise<ISaveStatus> {
+    const response = await this._options.makeRequest(
+      this._sessionUrl(path) + '?roomId=' + encodeURIComponent(roomId),
+      { method: 'GET' },
+      this._options.serverSettings
+    );
+    if (!response.ok) {
+      throw new Error('Cannot check notebook save status.');
+    }
+    const status = await response.json();
+    if (typeof status.pending !== 'boolean') {
+      throw new Error('Notebook room not available.');
+    }
+    return status;
+  }
+
+  async draftAction(
+    action: 'keep' | 'discard',
+    path: string,
+    roomId: string,
+    frontiers: unknown
+  ): Promise<void> {
+    const response = await this._options.makeRequest(
+      this._sessionUrl(path),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, roomId, draftFrontiers: frontiers })
+      },
+      this._options.serverSettings
+    );
+    if (!response.ok) {
+      throw new Error(
+        action === 'keep'
+          ? 'Could not confirm the draft. Keep this page open and copy any unsaved edits.'
+          : 'Could not confirm discard. Check the file and connection, close other views, wait for running cells and review any new edits.'
+      );
+    }
   }
 
   /** Save the server's room after it receives the edits already made here. */

@@ -154,13 +154,17 @@ async def test_a_batch_that_is_not_valid_queues_nothing(open_client, changes):
     assert (await client.queue())["requests"] == []
 
 
-async def test_two_notebooks_of_a_kernel_know_nothing_of_each_other(open_client):
+async def test_two_notebooks_of_a_kernel_know_nothing_of_each_other(open_client, stack):
     first = await open_client("A", "B")
     second = await open_client("A", "B", path="other.ipynb", kernel_id=first.kernel_id)
     a, b = await first.submit(("A", gate("1")), ("B", mark("2")))
     (other,) = await second.submit(("A", mark("3")))
     await until(lambda: first.ran() == "1")
 
+    # The second document has no execution handle yet, but its draft must
+    # stay protected until its waiting request has ended too.
+    assert stack.document_busy(first.document_id)
+    assert stack.document_busy(second.document_id)
     view = await second.queue()
     assert [r["request_id"] for r in view["requests"]] == [other]
     assert view["other_execution_active"] is True
@@ -174,6 +178,8 @@ async def test_two_notebooks_of_a_kernel_know_nothing_of_each_other(open_client)
     first.release()
 
     await second.ended(other)
+    assert not stack.document_busy(first.document_id)
+    assert not stack.document_busy(second.document_id)
     assert first.ran() == "13"
     await until(lambda: second.saved("A") == ("3\n", 2))
     assert await until(lambda: first.saved("A")) == ("1\n", 1)

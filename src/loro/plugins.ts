@@ -28,6 +28,7 @@ import {
 import { Contents, ServerConnection } from '@jupyterlab/services';
 import { conflictingServerExtensions } from '../conflicts';
 import { SHARED_MODEL_BINDING, standardBinding } from '../standard';
+import { followSaving } from './saveStatus';
 import { collaborationBackend, hasServerBackend } from './backend';
 import {
   LORO_CONTENT_PROVIDER_ID,
@@ -271,7 +272,10 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
         return;
       }
       void opening.then(
-        room => followAccess(panel, room),
+        room => {
+          followAccess(panel, room);
+          followSaving(panel, room, provider);
+        },
         // The context shows why the notebook did not open.
         () => undefined
       );

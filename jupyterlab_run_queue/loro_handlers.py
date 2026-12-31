@@ -86,11 +86,19 @@ class LoroSessionHandler(APIHandler):
         """Identify the last disk write made by this live room."""
         room_id = self.get_query_argument("roomId")
         state = self._service.store.states.get(room_id)
-        saved = None
-        if state and self._service.require_path(room_id) == notebook_path(path) == state.path:
-            saved = state.saved_at
         self.set_header("Cache-Control", "no-store")
-        self.finish({"saved": saved})
+        result: dict[str, t.Any] = {"saved": None, "mode": self._service.save_mode}
+        room = self._service.server.get_room(KIND_NOTEBOOK, room_id)
+        if state and room and self._service.require_path(room_id) == notebook_path(path):
+            if state.path == notebook_path(path):
+                result["saved"] = state.saved_at
+            result.update(
+                pending=room.dirty or room.canonical_dirty or room._flush_lock.locked(),
+                changed=state.unpublished,
+                conflict=state.conflict,
+                failed=bool(state.failed_saves),
+            )
+        self.finish(result)
 
     @tornado.web.authenticated
     @authorized(action="write")
@@ -100,14 +108,22 @@ class LoroSessionHandler(APIHandler):
         body = self.get_json_body()
         try:
             room_id = body["roomId"]
-            edits = body["frontiers"]
+            action = body.get("action", "save")
+            if action not in ("save", "discard", "keep"):
+                raise ValueError
+            # Older servers require "frontiers" for publishing a notebook.
+            # A draft operation must never be interpreted as such a request.
+            edits = body["frontiers" if action == "save" else "draftFrontiers"]
             if not isinstance(room_id, str) or not isinstance(edits, list) or not edits:
                 raise ValueError
             frontiers = [ID(int(item["peer"]), item["counter"]) for item in edits]
-        except (TypeError, KeyError, ValueError, OverflowError) as error:
+        except (AttributeError, TypeError, KeyError, ValueError, OverflowError) as error:
             raise tornado.web.HTTPError(400, reason="Invalid room or version.") from error
         try:
-            await self._service.save_room(path, room_id, frontiers)
+            if action == "discard":
+                await self._service.discard_draft(path, room_id, frontiers)
+            else:
+                await self._service.save_room(path, room_id, frontiers, draft_only=action == "keep")
         except IndexUnavailableError:
             raise
         except Exception as error:

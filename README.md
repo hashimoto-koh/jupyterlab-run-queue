@@ -118,7 +118,7 @@ update. To reinstall just the extension with your existing dependencies, replace
 Run this command in the folder containing the wheel. You need neither Git nor Node.js.
 
 ```bash
-python -m pip install ./jupyterlab_run_queue-1.0.0+3-py3-none-any.whl
+python -m pip install ./jupyterlab_run_queue-1.0.0+4-py3-none-any.whl
 ```
 
 ### From a local checkout
@@ -193,6 +193,9 @@ known by its path only, and the one that takes its place would get its outputs a
 `jupyter server extension enable jupyter_server_fileid`, restart the server and reload the page.
 
 ## Running cells
+
+By default Loro writes the notebook even if JupyterLab autosave is off.
+Use [manual save](#manual-save-and-recovery-drafts) to keep a recovery draft instead.
 
 Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row.
 
@@ -276,10 +279,10 @@ Current Cell*, interrupts the kernel or shuts it down; so does whoever runs the 
 
 | | Where | How long |
 | --- | --- | --- |
-| The notebook, with its outputs | The `.ipynb` file. With Loro it is saved by the server, page or no page; with Yjs while the shared document is open; otherwise when the page saves it | As long as the file |
+| The notebook, with its outputs | The `.ipynb` file. With Loro the server saves automatically by default. In manual mode use Save to write the file. Yjs saves while the shared document is open. Other backends save when the page saves | As long as the file |
 | The results: the outputs of each cell that ran, and the first line of its code | `results_dir`, one file each, readable by their owner only | 7 days, less when the limits on size or free space are reached |
 | The queue, and an input that is waited for | Memory of the server | Until the server stops |
-| Snapshots and history of the Loro rooms | `loro_snapshot_dir`, readable by their owner only | Snapshots stay; history as long as the results |
+| Snapshots and history of the Loro rooms | `loro_snapshot_dir`, readable by their owner only | Snapshots and manual-mode drafts stay. History lasts as long as the results |
 
 **The outputs are on disk twice**, in the notebook and in the results: clearing the outputs of a cell
 does not delete its result. Stop the server and delete `results_dir` to be rid of them, or lower
@@ -427,15 +430,62 @@ their [results](#run-queue-api) only.
   has to be a file id.
 - `POST /api/loro/session/{path}` requires write access to contents. Send the live room's
   `roomId` and its Loro `frontiers` (an array of peer and counter pairs). A 204 confirms
-  the save. A 409 means the server could not confirm it.
+  the save. A 409 means the server could not confirm it. In manual mode send
+  `action` set to `keep` or `discard` and `draftFrontiers` in place of `frontiers`
+  to flush the draft or replace it with the current file. Discard requires the
+  exact current version and rejects queued or running work and other connections.
 - `GET /api/loro/session/{path}?roomId=…` requires read access to contents. It returns
-  `saved`, the last modification time recorded when this room wrote the file, or null.
+  `mode` and `saved` (the last confirmed file time or null). For a matching live
+  room it also reports `pending`, `changed`, `conflict` and `failed`.
 - `GET /api/loro/ws/notebook/{roomId}` is the room's WebSocket, speaking the
   [loro-sync](https://github.com/datalayer/loro-sync) protocol. It is authenticated like
   any Jupyter WebSocket (`?token=` or the login cookie). Who may write `contents`
   updates the room; who may only read them views it (the first frame says which).
 
 ### The notebook file
+
+The line below the notebook toolbar shows **Server autosave** or **Manual save**.
+This policy applies to all Loro notebooks on one server, including other editors
+of the same notebook. JupyterLab's *Autosave Documents* setting does not control
+it. Yjs and notebooks using the standard editor keep their own save behavior.
+
+#### Manual save and recovery drafts
+
+To protect the original file, set this in `jupyter_server_config.py` and restart
+the server, or start JupyterLab with `jupyter lab --RunQueueApp.loro_save_mode=manual`.
+
+```python
+c.RunQueueApp.loro_save_mode = "manual"
+```
+
+- **Draft · Manual save** means the server has kept changes separately from
+  the file. Reopening the notebook resumes the shared draft, including outputs
+  produced after all browsers closed. Closing a tab with **Keep draft and close**
+  waits for the server to store the draft. Closing the browser, ending execution,
+  evicting an idle room and stopping the server never publish a draft.
+- **Save** (Ctrl+S) and **Save All** write the live notebook, including changes
+  from other editors. **Save As** to another path creates a separate copy.
+  Other software reading the original file sees its last saved version. Save
+  before printing or exporting if the export should include your edits.
+- **Discard draft…** replaces the shared notebook with the current file after
+  confirmation. Close other connections and let queued and running cells finish first.
+  A newer edit cancels the discard. This does not delete checkpoints, execution
+  results or historical Loro operations.
+- If the file changes outside the room (including a checkpoint restore), a
+  clean room follows it. With unpublished changes, **File changed · Draft kept**
+  blocks Save. Use **Save As** to keep a separate copy before discarding the draft.
+  Jupyter's contents API cannot prevent an external write racing the final write.
+- Recovery snapshots are owner-only files in `drafts/` under `loro_snapshot_dir`.
+  One snapshot per room, including its file revision and edit history, remains
+  across restarts without a time limit. Switching to automatic mode leaves these
+  files alone. Resolve drafts before switching. Removing a notebook or losing its
+  file ID may leave the corresponding draft inaccessible.
+- A failed draft write is retried separately. Keep the tab open and copy your
+  work if saving fails. An abrupt stop can lose edits that have not reached
+  durable storage. A failed explicit Save is never retried as a background
+  write to the notebook file.
+
+#### Server autosave (default)
 
 The `.ipynb` stays what every other tool reads. A room is loaded from it, and saved
 back to it `loro_save_delay` seconds (1 by default) after the last change. A Loro
@@ -584,7 +634,8 @@ changed, and they are back with `yjs`.
 | `max_result_bytes`, `max_total_result_bytes` | 1 GB, 5 GB | Bytes of the files of the results kept per kernel and in all, the oldest ones forgotten first |
 | `min_free_bytes` | 2 GB | Space left free on the disk of the results |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
-| `loro_save_delay` | `1.0` | Seconds of quiet before a room is saved to its file |
+| `loro_save_mode` | `auto` | Write to the notebook automatically or use `manual` to keep recovery drafts until Save |
+| `loro_save_delay` | `1.0` | Seconds of quiet before saving the file or draft |
 | `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks only when it is saved, and just after |
 | `loro_output_flush_interval` | `0.016` | Least time between two updates carrying a running cell's outputs; `0` sends one per turn of the event loop |
 | `loro_history_limit` | 32 MiB | Size of a Loro room above which its history is cut; `0` keeps it all |

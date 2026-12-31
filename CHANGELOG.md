@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0+4
+
+- Show the server's Loro save policy in notebooks. Set
+  `RunQueueApp.loro_save_mode` to `manual` to keep shared recovery drafts and
+  update the original notebook only on explicit save. The default is `auto`.
+
 ## 1.0.0+3
 
 - Show `[*]` and a blue _Queued_ badge with a clock on waiting cells. Keep the

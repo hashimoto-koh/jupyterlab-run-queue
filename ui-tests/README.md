@@ -19,6 +19,12 @@ cells write.
 > There is a UI mode that you may like; see the
 > [Playwright UI mode documentation](https://playwright.dev/docs/test-ui-mode).
 
+## Manual save tests
+
+Run `JUPYTER_UI_TEST_DRAFTS=1 jlpm playwright test drafts.spec.ts` from this
+directory to check the manual Loro policy on a separate test server. Other
+suites expect the default automatic file saves.
+
 ## Run the tests
 
 > All commands are assumed to be executed from the root directory

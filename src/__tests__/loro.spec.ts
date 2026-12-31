@@ -4,6 +4,7 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
+import { saveLabel } from '../loro/saveStatus';
 import { correctLoroChanges } from '../loro/cellChanges';
 import { followOutputUpdates } from '../loro/outputUpdates';
 import { addUndoEvents } from '../loro/undoEvents';
@@ -336,6 +337,35 @@ describe('notebook recovery notifications', () => {
       expect(options?.autoClose).toBe(false);
     }
   );
+});
+
+describe('the Loro notebook save policy', () => {
+  const initial = {
+    mode: 'manual' as const,
+    pending: false,
+    changed: false,
+    conflict: false,
+    failed: false
+  };
+  it('shows the destination and distinguishes draft changes from pending writes', () => {
+    expect(saveLabel({ ...initial, mode: 'auto' })).toBe('Server autosave');
+    expect(saveLabel(initial)).toBe('Manual save');
+    expect(saveLabel({ ...initial, changed: true })).toBe(
+      'Draft · Manual save'
+    );
+    expect(saveLabel({ ...initial, pending: true, changed: true })).toBe(
+      'Saving draft…'
+    );
+    expect(saveLabel({ ...initial, conflict: true })).toBe(
+      'File changed · Draft kept'
+    );
+  });
+
+  it('prioritizes failed writes and names what failed', () => {
+    const error = { ...initial, failed: true, pending: true };
+    expect(saveLabel(error)).toBe('Draft save failed');
+    expect(saveLabel({ ...error, mode: 'auto' })).toBe('Autosave failed');
+  });
 });
 
 describe('the Loro content provider', () => {

@@ -622,6 +622,13 @@ class ExecutionStack:
         """A request that is queued, running or ended; reading it changes nothing."""
         return self.__requests.get(request_id)
 
+    def document_busy(self, document_id: str) -> bool:
+        """Whether any queue can still deliver a result to this document."""
+        return any(
+            request.document_id == document_id and not request.terminal
+            for request in self.__requests.values()
+        )
+
     def is_active(self, request_id: str, document_id: str) -> bool:
         """Whether a request waits or runs, for all that is known in this notebook."""
         request = self.__requests.get(request_id)
