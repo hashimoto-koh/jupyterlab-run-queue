@@ -91,6 +91,22 @@ describe('what a refusal says', () => {
     }
   );
 
+  it('distinguishes a missing queue API from a missing notebook', () => {
+    const missing = new RequestError(
+      404,
+      'unexpected',
+      'The server answered 404.'
+    );
+    const message = describeRefusal(refused('error', missing));
+    expect(message).toContain('Run Queue API not found (404)');
+    expect(message).toContain('restarting Jupyter Server');
+    expect(message.length).toBeLessThanOrEqual(140);
+    const detached = new RequestError(404, 'not_attached', 'No such notebook.');
+    expect(describeRefusal(refused('error', detached))).toBe(
+      '2 cells were not queued. No such notebook.'
+    );
+  });
+
   it('nothing to a user who gave up or closed the notebook', () => {
     expect(describeRefusal(refused('discarded'))).toBe('');
     expect(describeRefusal(refused('closed'))).toBe('');

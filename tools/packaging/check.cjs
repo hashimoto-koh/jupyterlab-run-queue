@@ -1,10 +1,12 @@
 // Checks an installed distribution in a real browser. Disposable installations only.
-//   SCENARIO=own|viewer|conflict|other|standard PORT=n [BACKEND=yjs] node check.cjs
+//   SCENARIO=own|viewer|conflict|other|standard|frontend-only|missing-wasm PORT=n [BACKEND=yjs] node check.cjs
 // own       this extension executes the cells, under a base_url
 // viewer    a user who may only read contents
 // conflict  the server extension of jupyter-server-nbmodel is enabled too
 // other     the configuration enabled jupyterlab-cell-queue again
 // standard  this extension is uninstalled or disabled
+// frontend-only  the page sees the plugin before the server is restarted
+// missing-wasm   a failed Loro download must not break the notebook editor
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
@@ -72,6 +74,9 @@ async function main() {
   const root = join(home, 'nb');
   const file = join(root, 'probe.ipynb');
   fs.mkdirSync(root);
+  const missingWasm = SCENARIO === 'missing-wasm';
+  const standardExecution = missingWasm || SCENARIO === 'frontend-only';
+  if (standardExecution) NOTEBOOK.cells[0].source = '1 + 1';
   fs.writeFileSync(file, JSON.stringify(NOTEBOOK));
   fs.mkdirSync(join(home, 'config/labconfig'), { recursive: true });
   if (SCENARIO === 'viewer')
@@ -92,6 +97,9 @@ async function main() {
       '--ServerApp.ip=127.0.0.1',
       '--ServerApp.port=' + port,
       '--ServerApp.port_retries=0',
+      ...(SCENARIO === 'frontend-only'
+        ? ['--ServerApp.jpserver_extensions=jupyterlab_run_queue=False']
+        : []),
       '--ServerApp.base_url=/a/b/'
     ],
     {
@@ -133,11 +141,23 @@ async function main() {
     const context = await browser.newContext();
     await context.request.get(base + '/api/status', { headers });
     const page = await context.newPage();
+    let blocked = false;
+    if (missingWasm) {
+      await page.route(
+        /\/jupyterlab-run-queue\/static\/[^/]+\.wasm(\?.*)?$/,
+        route => {
+          blocked = true;
+          return route.fulfill({ status: 404, body: 'Missing WebAssembly' });
+        }
+      );
+    }
     const posts = [];
+    const queueRequests = [];
     // Rooms of jupyter-collaboration opened for the notebook.
     const yjsRooms = [];
     page.on('request', r => {
       const { pathname } = new URL(r.url());
+      if (pathname.includes('/api/run-queue/')) queueRequests.push(pathname);
       if (
         r.method() === 'POST' &&
         /\/run-queue\/v1\/kernels\/[^/]+\/batches$/.test(pathname)
@@ -214,6 +234,39 @@ async function main() {
         )
       );
 
+    if (standardExecution) {
+      assert.equal(blocked, missingWasm);
+      assert.equal(report.backend, missingWasm ? BACKEND : null);
+      assert.deepEqual(report.executors, [
+        missingWasm
+          ? 'jupyterlab-run-queue:standard-cell-executor'
+          : 'jupyterlab-run-queue:notebook-cell-executor'
+      ]);
+      const warning = missingWasm
+        ? /Run Queue failed to load/
+        : /Run Queue is off/;
+      await page.getByText(warning).first().waitFor();
+      await page.locator('.jp-Cell .cm-content').first().click();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.type('#edited');
+      await until('standard editor binding', async () =>
+        /#edited$/.test(await source(0))
+      );
+      await run('notebook:run-all-cells');
+      await until('standard cell execution', async () => {
+        const result = await page.evaluate(() =>
+          window.jupyterapp.shell.currentWidget.content.widgets[0].model.sharedModel.getOutputs()
+        );
+        return (
+          result.length === 1 &&
+          result[0].data?.['text/plain'] === '2' &&
+          (await outputs())[1] === 'two\n'
+        );
+      });
+      assert.deepEqual(queueRequests, []);
+      console.log(JSON.stringify(report));
+      return;
+    }
     if (SCENARIO === 'viewer') {
       assert.deepEqual(report.readOnly, [true, true]);
       const before = fs.readFileSync(file, 'utf8');

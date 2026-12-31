@@ -17,8 +17,7 @@ import {
 import { Notification } from '@jupyterlab/apputils';
 import {
   EditorExtensionRegistry,
-  IEditorExtensionRegistry,
-  ybinding
+  IEditorExtensionRegistry
 } from '@jupyterlab/codemirror';
 import {
   INotebookTracker,
@@ -28,7 +27,8 @@ import {
 } from '@jupyterlab/notebook';
 import { Contents, ServerConnection } from '@jupyterlab/services';
 import { conflictingServerExtensions } from '../conflicts';
-import { collaborationBackend } from './backend';
+import { SHARED_MODEL_BINDING, standardBinding } from '../standard';
+import { collaborationBackend, hasServerBackend } from './backend';
 import {
   LORO_CONTENT_PROVIDER_ID,
   LoroContentProvider
@@ -44,7 +44,7 @@ export const YJS_NOTEBOOK_PLUGINS = [
 ];
 
 /** The editor extension JupyterLab binds an editor to its shared model with. */
-export const SHARED_MODEL_BINDING = 'shared-model-binding';
+export { SHARED_MODEL_BINDING };
 export const LORO_REMOTE_CURSORS = 'loro-remote-cursors';
 
 /**
@@ -63,10 +63,7 @@ export function registerSharedModelBinding(
       return EditorExtensionRegistry.createImmutableExtension(
         isLoroCell(sharedModel)
           ? loroBinding(sharedModel)
-          : ybinding({
-              ytext: sharedModel.ysource,
-              undoManager: sharedModel.undoManager ?? undefined
-            })
+          : standardBinding(sharedModel)
       );
     }
   });
@@ -220,8 +217,8 @@ export const loroNotebook: JupyterFrontEndPlugin<void> = {
       // This server extension is inactive: there are no rooms to open.
       return;
     }
-    if (collaborationBackend() === 'yjs') {
-      // The Yjs collaboration opens the notebooks.
+    if (!hasServerBackend() || collaborationBackend() === 'yjs') {
+      // Leave the notebook factory with JupyterLab or Yjs.
       return;
     }
     const drive = (

@@ -180,6 +180,9 @@ export function describeRefusal(
       }${again}`;
     }
     case 'error':
+      if (error?.status === 404 && error.reason === 'unexpected') {
+        return `${were} not queued. Run Queue API not found (404). Check the server extension and reload after restarting Jupyter Server.`;
+      }
       return `${were} not queued. ${error?.message ?? ''}`.trim();
     case 'behind':
       return `${were} not queued either, being asked for after it.`;

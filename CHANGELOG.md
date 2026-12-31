@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0+2
+
+- If Loro fails to load at startup, keep the notebook editor and standard cell
+  execution available and warn that Run Queue is off.
+- If Jupyter Server has not loaded Run Queue yet, the frontend warns you and uses
+  standard JupyterLab cell execution until you restart the server and reload the page.
+
 ## 1.0.0+1
 
 ### JupyterLab Run Queue

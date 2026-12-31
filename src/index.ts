@@ -4,17 +4,15 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
-import { loroNotebook, sharedModelBinding } from './loro/plugins';
-import {
-  conflictReporter,
-  notebookCellExecutor,
-  notebookQueueDisplay
-} from './plugin';
+import { standardPlugins } from './standard';
 
-export default [
-  conflictReporter,
-  notebookCellExecutor,
-  notebookQueueDisplay,
-  sharedModelBinding,
-  loroNotebook
-];
+// The package disables JupyterLab's own executor and editor binding. Keep
+// their replacements available even if the Loro WebAssembly cannot load.
+// Choose once at startup, never after a cell might have been submitted.
+export default await import('./extension').then(
+  extension => extension.default,
+  error => {
+    console.error('Run Queue failed to load.', error);
+    return standardPlugins();
+  }
+);

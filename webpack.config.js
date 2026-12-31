@@ -4,12 +4,12 @@
  * Distributed under the terms of the Modified BSD License.
  */
 
-/*
- * loro-crdt is WebAssembly: its bundler entry, which a development build
- * resolves, imports the `.wasm` file as a module, and its browser entry
- * awaits it at the top of the module.
- */
+// The default production entry uses synchronous XMLHttpRequest for the
+// WebAssembly binary. Use the async bundler entry in both build modes.
 module.exports = {
+  resolve: {
+    alias: { 'loro-crdt$': require.resolve('loro-crdt/bundler') }
+  },
   experiments: {
     asyncWebAssembly: true,
     topLevelAwait: true

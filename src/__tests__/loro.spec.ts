@@ -726,6 +726,16 @@ describe('the Loro notebook plugin', () => {
     PageConfig.setOption(BACKEND_OPTION, '');
   });
 
+  it('leaves the notebook factory alone on a server without Run Queue', () => {
+    PageConfig.setOption(BACKEND_OPTION, '');
+    const { app, registered, tracker, factory } = application();
+    void loroNotebook.activate(app as any, factory, tracker);
+    expect(registered.size).toBe(0);
+    expect(factory.contentProviderId).toBeUndefined();
+    expect(tracker.forEach).not.toHaveBeenCalled();
+    expect(app.deregisterPlugin).not.toHaveBeenCalled();
+  });
+
   it('steps aside when the server keeps notebooks in Yjs', () => {
     PageConfig.setOption(BACKEND_OPTION, 'yjs');
     const { app, registered, tracker, factory } = application();

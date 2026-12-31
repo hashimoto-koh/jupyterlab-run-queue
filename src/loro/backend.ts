@@ -12,6 +12,11 @@ export type CollaborationBackend = 'loro' | 'yjs';
 /** The page config option the server extension writes its backend to. */
 export const BACKEND_OPTION = 'runQueueCollaborationBackend';
 
+/** A page served before the server extension started has no queue API. */
+export function hasServerBackend(): boolean {
+  return Boolean(PageConfig.getOption(BACKEND_OPTION));
+}
+
 /**
  * The backend the server runs with, as its page says. A page that does not
  * say comes from a server extension that does not match this frontend: that

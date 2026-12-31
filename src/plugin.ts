@@ -18,7 +18,8 @@ import {
 import {
   INotebookCellExecutor,
   INotebookTracker,
-  NotebookPanel
+  NotebookPanel,
+  runCell
 } from '@jupyterlab/notebook';
 import { IStatusBar } from '@jupyterlab/statusbar';
 import {
@@ -30,6 +31,7 @@ import { NotebookCellServerExecutor } from './executor';
 import { queueIcon } from './icon';
 import { restoreKernelModelStatus } from './kernelStatus';
 import { LocalEdits } from './localEdits';
+import { hasServerBackend } from './loro/backend';
 import type { NotebookQueue } from './notebookQueue';
 import { NotebookView } from './notebookView';
 import { correctCellChanges } from './outputChanges';
@@ -84,6 +86,18 @@ export const notebookCellExecutor: JupyterFrontEndPlugin<INotebookCellExecutor> 
     autoStart: true,
     provides: INotebookCellExecutor,
     activate: (app: JupyterFrontEnd): INotebookCellExecutor => {
+      // Installing the labextension can disable the stock executor while the
+      // running server still predates the installation. Decide before sending
+      // any request. A failed submission must never be replayed locally.
+      if (!hasServerBackend() && conflictingServerExtensions().length === 0) {
+        void app.started.then(() => {
+          Notification.warning(
+            'Run Queue is off. Cells run in standard JupyterLab mode. Keep this tab open. Restart Jupyter Server and reload to enable the queue.',
+            { autoClose: false }
+          );
+        });
+        return { runCell };
+      }
       const executor = new NotebookCellServerExecutor({
         serverSettings: app.serviceManager.serverSettings,
         // A frozen cell runs in a JupyterLab that cannot thaw it.

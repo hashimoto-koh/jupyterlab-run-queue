@@ -118,7 +118,7 @@ update. To reinstall just the extension with your existing dependencies, replace
 Run this command in the folder containing the wheel. You need neither Git nor Node.js.
 
 ```bash
-python -m pip install ./jupyterlab_run_queue-1.0.0+1-py3-none-any.whl
+python -m pip install ./jupyterlab_run_queue-1.0.0+2-py3-none-any.whl
 ```
 
 ### From a local checkout
@@ -131,9 +131,13 @@ python -m pip install .
 
 ### After installation
 
-Both extensions are enabled by the installation. Restart the server, reload the page, and check with
-`jupyter server extension list` and `jupyter labextension list`. To turn the extension off without
-removing it, and on again:
+**Restart the Jupyter Server that serves your notebook, then reload the page.**
+Save your work and let running jobs finish first. Restarting a kernel or refreshing
+a tab alone cannot load the new server extension. If you run several Jupyter
+servers, each needs a restart to pick up the installation.
+
+Check the [server and frontend extensions](#troubleshoot) if the Run Queue panel
+is missing. To turn the extension off without removing it, and on again:
 
 ```bash
 jupyter labextension disable jupyterlab-run-queue
@@ -598,6 +602,34 @@ pip uninstall jupyterlab_run_queue
 The results and the Loro snapshots stay in Jupyter's data directory (`jupyter --data-dir`).
 
 ## Troubleshoot
+
+### A notebook opens as text
+
+If you see raw JSON, do not save it from the text editor. Close the text view
+and use **Open With → Notebook**. If necessary, save other work first and
+reload JupyterLab. To temporarily disable Run Queue in the JupyterLab
+environment, run `jupyter labextension disable jupyterlab-run-queue` and reload.
+
+If the Run Queue entry point loads but its WebAssembly download fails,
+JupyterLab uses the standard notebook editor and cell execution. A warning
+appears at startup. Keep the tab open and avoid editing the same notebook
+on another device in this mode.
+
+### Run Queue is off or the server answered 404
+
+A server started before installation can serve the new frontend without the
+queue API. If the page has no Run Queue backend, the extension warns you and
+uses JupyterLab's standard cell execution. **Keep the tab open.** Waiting cells
+and output recovery across disconnects are unavailable in this mode.
+
+Save your work, wait for running jobs to finish, restart Jupyter Server, and
+reload the notebook. Try `1 + 1` in a Python notebook and check for the Run Queue
+panel. If the queue API returns a 404 after a submission, check what has already
+run before trying again. The extension never resubmits that cell to the kernel
+through the standard executor.
+
+Run the following checks in the environment that starts Jupyter Server, which
+may differ from the Python environment of your notebook kernel.
 
 If you are seeing the frontend extension, but it is not working, check
 that the server extension is enabled:
