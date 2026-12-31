@@ -7,10 +7,13 @@ JavaScript objects through the global window variable.
 
 import os
 from importlib.util import find_spec
+from tempfile import mkdtemp
 
 from jupyterlab.galata import configure_jupyter_server
 
 configure_jupyter_server(c)
+# Exercise the Settings Editor without reading or changing the developer's preferences.
+c.LabApp.user_settings_dir = mkdtemp(prefix="run-queue-test-settings-")
 
 # Not 8888: a JupyterLab in use may listen there. Fail rather than move on.
 c.ServerApp.port = int(os.environ.get("JUPYTER_UI_TEST_PORT", "18888"))

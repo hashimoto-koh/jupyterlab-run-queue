@@ -118,7 +118,7 @@ update. To reinstall just the extension with your existing dependencies, replace
 Run this command in the folder containing the wheel. You need neither Git nor Node.js.
 
 ```bash
-python -m pip install ./jupyterlab_run_queue-1.0.0+4-py3-none-any.whl
+python -m pip install ./jupyterlab_run_queue-1.0.0+5-py3-none-any.whl
 ```
 
 ### From a local checkout
@@ -451,8 +451,27 @@ it. Yjs and notebooks using the standard editor keep their own save behavior.
 
 #### Manual save and recovery drafts
 
-To protect the original file, set this in `jupyter_server_config.py` and restart
-the server, or start JupyterLab with `jupyter lab --RunQueueApp.loro_save_mode=manual`.
+1. Open **Settings → Settings Editor** and search for **JupyterLab Run Queue**.
+2. Under **Notebook saving**, choose **Manual save**. To enable automatic
+   writes to the original file, choose **Server autosave**. Save or discard
+   outstanding drafts before switching to automatic writes.
+3. Wait for running and queued work to finish, restart **Jupyter Server** and
+   reload JupyterLab. Restarting a kernel or refreshing a tab alone does not
+   apply the change. Check the active mode below the notebook toolbar.
+
+The choice applies to all Loro notebooks and editors on the server. Other
+servers using the same JupyterLab user settings directory also pick it up
+at their next start. A change never switches an open room to another store.
+
+**Use server setting** (the default) follows `RunQueueApp.loro_save_mode`,
+which defaults to `auto`. An explicit choice in the Settings Editor takes
+precedence over both the Python configuration and the command line. If the
+preference cannot be read or validated, Run Queue warns in the server log and
+uses manual save to protect the original files.
+
+To configure the server default, start JupyterLab with
+`jupyter lab --RunQueueApp.loro_save_mode=manual` or set the following in
+`jupyter_server_config.py` and restart the server.
 
 ```python
 c.RunQueueApp.loro_save_mode = "manual"
@@ -634,7 +653,7 @@ changed, and they are back with `yjs`.
 | `max_result_bytes`, `max_total_result_bytes` | 1 GB, 5 GB | Bytes of the files of the results kept per kernel and in all, the oldest ones forgotten first |
 | `min_free_bytes` | 2 GB | Space left free on the disk of the results |
 | `loro_snapshot_dir` | Jupyter data dir | Where the Loro snapshots are kept |
-| `loro_save_mode` | `auto` | Write to the notebook automatically or use `manual` to keep recovery drafts until Save |
+| `loro_save_mode` | `auto` | Default when the Settings Editor uses **Use server setting**. Choose `manual` to keep recovery drafts until Save |
 | `loro_save_delay` | `1.0` | Seconds of quiet before saving the file or draft |
 | `loro_file_poll_interval` | `1.0` | Seconds between checks of an open notebook's file; `0` checks only when it is saved, and just after |
 | `loro_output_flush_interval` | `0.016` | Least time between two updates carrying a running cell's outputs; `0` sends one per turn of the event loop |

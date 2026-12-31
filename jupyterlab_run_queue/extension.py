@@ -94,7 +94,8 @@ class RunQueueApp(ExtensionApp):
         default_value="auto",
         config=True,
         help=(
-            "Server-wide Loro save policy. 'auto' writes notebooks automatically. "
+            "Default Loro save policy when JupyterLab uses the server setting. "
+            "'auto' writes notebooks automatically. "
             "'manual' saves recovery drafts and writes .ipynb only on explicit Save."
         ),
     )
@@ -263,6 +264,39 @@ class RunQueueApp(ExtensionApp):
             get_logger().warning("%i collaboration extensions found.", n_extensions)
         return YjsDocumentResolver(next(iter(rtc_extensions)))
 
+    def _loro_save_mode(self) -> str:
+        """Resolve the Settings Editor choice once, before opening any rooms."""
+        apps = self.serverapp.extension_manager.extension_apps.get("jupyterlab")
+        if not apps:
+            return self.loro_save_mode
+
+        from jupyterlab_server.settings_utils import get_settings
+
+        lab = next(iter(apps))
+        try:
+            plugin, warnings = get_settings(
+                app_settings_dir=lab.app_settings_dir,
+                schemas_dir=lab.schemas_dir,
+                settings_dir=lab.user_settings_dir,
+                schema_name="jupyterlab-run-queue:settings",
+                labextensions_path=lab.extra_labextensions_path + lab.labextensions_path,
+            )
+            default_mode = plugin["schema"]["properties"]["saveMode"]["default"]
+            mode = plugin["settings"].get("saveMode", default_mode)
+            if not any(warnings):
+                if mode == "server":
+                    return self.loro_save_mode
+                if mode in ("manual", "auto"):
+                    return mode
+            reason = "invalid setting"
+        except Exception as error:
+            # Parse errors may contain private settings. Never log their text.
+            reason = type(error).__name__
+
+        # A broken preference must not silently start overwriting original files.
+        get_logger().warning("Cannot read Run Queue save settings (%s). Using manual save.", reason)
+        return "manual"
+
     def _loro_service(self, file_ids: FileIds):
         from jupyterlab_run_queue.loro_service import LoroRoomService
 
@@ -272,7 +306,7 @@ class RunQueueApp(ExtensionApp):
             file_ids,
             snapshot_dir,
             save_delay=self.loro_save_delay,
-            save_mode=self.loro_save_mode,
+            save_mode=self._loro_save_mode(),
             file_poll_interval=self.loro_file_poll_interval,
             output_flush_interval=self.loro_output_flush_interval,
             idle_timeout=self.loro_room_idle_timeout,
@@ -347,9 +381,11 @@ class RunQueueApp(ExtensionApp):
         web_settings["run_queue_collaboration_backend"] = self.collaboration_backend
         web_settings["run_queue_loro_service"] = self.loro_service
         # For the JupyterLab extension: which shared model a notebook opens with.
-        web_settings.setdefault("page_config_data", {})["runQueueCollaborationBackend"] = (
-            self.collaboration_backend
-        )
+        page_config = web_settings.setdefault("page_config_data", {})
+        page_config["runQueueCollaborationBackend"] = self.collaboration_backend
+        if self.loro_service is not None:
+            page_config["runQueueLoroSaveMode"] = self.loro_service.save_mode
+            page_config["runQueueLoroDefaultSaveMode"] = self.loro_save_mode
         documents = Documents(
             file_ids,
             lambda: self.serverapp.session_manager,

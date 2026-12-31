@@ -82,8 +82,12 @@ build-function = "hatch_jupyter_builder.npm_builder"
 ensured-targets = [
     "jupyterlab_run_queue/labextension/static/style.js",
     "jupyterlab_run_queue/labextension/package.json",
+    "jupyterlab_run_queue/labextension/schemas/jupyterlab-run-queue/settings.json",
 ]
-skip-if-exists = ["jupyterlab_run_queue/labextension/static/style.js"]
+skip-if-exists = [
+    "jupyterlab_run_queue/labextension/static/style.js",
+    "jupyterlab_run_queue/labextension/schemas/jupyterlab-run-queue/settings.json",
+]
 
 [tool.hatch.build.hooks.jupyter-builder.build-kwargs]
 build_cmd = "build:prod"

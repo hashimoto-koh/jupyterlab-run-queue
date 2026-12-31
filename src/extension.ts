@@ -5,6 +5,7 @@
  */
 
 import { loroNotebook, sharedModelBinding } from './loro/plugins';
+import { saveSettings } from './loro/settings';
 import {
   conflictReporter,
   notebookCellExecutor,
@@ -16,5 +17,6 @@ export default [
   notebookCellExecutor,
   notebookQueueDisplay,
   sharedModelBinding,
-  loroNotebook
+  loroNotebook,
+  saveSettings
 ];

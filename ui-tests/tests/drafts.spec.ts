@@ -29,6 +29,45 @@ test('the notebook names the server save policy', async ({
   await device.close();
 });
 
+test('saving preferences take effect only after restarting the server', async ({
+  browser,
+  notebook
+}) => {
+  await notebook.create({ A: '1 + 1' });
+  const device = await Device.open(browser, notebook);
+  const { page } = device;
+  const manual = !!process.env.JUPYTER_UI_TEST_DRAFTS;
+  const current = manual ? 'Manual save' : 'Server autosave';
+  const next = manual ? 'Server autosave' : 'Manual save';
+  await expect(status(device)).toHaveText(current, POLL);
+  await page.evaluate(async () => {
+    const app = (window as any).jupyterapp;
+    await app.restored;
+    void app.commands.execute('settingeditor:open', {
+      query: 'JupyterLab Run Queue'
+    });
+  });
+  const select = page.locator('select[id$="_saveMode"]');
+  const notice = page.getByText(
+    `Run Queue is using ${current}. Restart Jupyter Server to apply ${next}.`
+  );
+  const choose = async (label: string) => {
+    const saved = page.waitForResponse(
+      r =>
+        r.url().includes('/api/settings/jupyterlab-run-queue') &&
+        r.request().method() === 'PUT'
+    );
+    await select.selectOption({ label });
+    expect((await saved).ok()).toBe(true);
+  };
+  await choose(next);
+  await expect(notice).toBeVisible();
+  await expect(status(device)).toHaveText(current);
+  await choose('Use server setting');
+  await expect(notice).toBeHidden();
+  await device.close();
+});
+
 test.describe('shared recovery drafts', () => {
   test.skip(
     !process.env.JUPYTER_UI_TEST_DRAFTS,

@@ -1,6 +1,6 @@
 {
     "name": "jupyterlab-run-queue",
-    "version": "1.0.0+4",
+    "version": "1.0.0+5",
     "description": "Runs notebook cells on the Jupyter server, in order, with or without a browser connected.",
     "keywords": [
         "jupyter",
@@ -17,6 +17,7 @@
         "LICENSE-jupyterlab-cell-queue",
         "UPSTREAM.md",
         "lib/**/*.{d.ts,eot,gif,html,jpg,js,js.map,json,png,svg,woff2,ttf}",
+        "schema/*.json",
         "style/**/*.{css,js,eot,gif,html,jpg,json,png,svg,woff2,ttf}",
         "src/**/*.{ts,tsx}"
     ],
@@ -71,6 +72,7 @@
         "@jupyterlab/outputarea": "^4.7.0",
         "@jupyterlab/rendermime": "^4.7.0",
         "@jupyterlab/services": "^7.7.0",
+        "@jupyterlab/settingregistry": "^4.7.0",
         "@jupyterlab/statusbar": "^4.7.0",
         "@jupyterlab/translation": "^4.7.0",
         "@jupyterlab/ui-components": "^4.7.0",
@@ -142,6 +144,7 @@
             "jupyterlab-cell-queue"
         ],
         "extension": true,
+        "schemaDir": "schema",
         "outputDir": "jupyterlab_run_queue/labextension",
         "webpackConfig": "./webpack.config.js"
     },

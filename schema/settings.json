@@ -1,0 +1,20 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "JupyterLab Run Queue",
+  "description": "Saving notebooks with the Loro collaboration backend",
+  "type": "object",
+  "properties": {
+    "saveMode": {
+      "title": "Notebook saving",
+      "description": "Restart Jupyter Server to apply this choice to all Loro notebooks. Manual save keeps recovery drafts and updates the notebook file only on Save. Save or discard drafts before switching to server autosave. This is independent of JupyterLab’s Autosave Documents setting.",
+      "type": "string",
+      "oneOf": [
+        { "const": "server", "title": "Use server setting" },
+        { "const": "manual", "title": "Manual save" },
+        { "const": "auto", "title": "Server autosave" }
+      ],
+      "default": "server"
+    }
+  },
+  "additionalProperties": false
+}

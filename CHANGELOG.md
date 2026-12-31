@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0+5
+
+- Choose **Manual save**, **Server autosave** or **Use server setting** in
+  JupyterLab's Settings Editor under **JupyterLab Run Queue**. Restart Jupyter
+  Server to apply the choice to all Loro notebooks.
+
 ## 1.0.0+4
 
 - Show the server's Loro save policy in notebooks. Set
