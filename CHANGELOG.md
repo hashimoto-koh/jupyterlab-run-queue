@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Show `[*]` and a blue _Queued_ badge with a clock on waiting cells. Keep the
+  previous execution count and outputs intact until the cell starts.
+
 ## 1.0.0+2
 
 - If Loro fails to load at startup, keep the notebook editor and standard cell

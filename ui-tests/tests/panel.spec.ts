@@ -52,11 +52,14 @@ test('a cell is removed in the panel, and all the pages are closed', async ({
   await expect(first.rows.nth(0)).toContainText('Cell 1 · running');
   await expect(first.rows.nth(1)).toContainText('Cell 2 · queued');
   await expect(first.rows.nth(0).getByText('Remove')).toBeHidden();
+  await expect(first.prompt(1)).toHaveText('[*]:');
   await first.panel
     .getByRole('button', { name: 'Remove Cell 2 from the queue' })
     .click();
   await expect(first.rows).toHaveCount(2);
   await expect(first.status(1)).toHaveText('');
+  await expect(first.prompt(1)).toHaveText('[7]:');
+  await expect(first.output(1)).toContainText('old');
   await expect(first.panel).toContainText('this page can be closed');
   await first.close();
   await expect
@@ -88,7 +91,12 @@ test('a stop lets the running cell end, and takes the next ones', async ({
   const device = await Device.open(browser, notebook);
   await start(device, notebook);
   const stop = device.panel.getByRole('button', { name: /^Stop after/ });
+  await expect(device.prompt(1)).toHaveText('[*]:');
+  await expect(device.prompt(2)).toHaveText('[*]:');
   await stop.click();
+  await expect(device.prompt(0)).toHaveText('[*]:');
+  await expect(device.prompt(1)).toHaveText('[7]:');
+  await expect(device.prompt(2)).toHaveText('[ ]:');
   await expect(device.rows).toHaveCount(1);
   await expect(stop).toBeDisabled();
   await expect(
@@ -360,11 +368,15 @@ test('two views of a notebook show the same queue', async ({
   await expect(device.page.locator('.jp-NotebookPanel')).toHaveCount(1);
   await expect(device.rows).toHaveCount(2);
   await expect(device.status(1)).toHaveText('Queued');
+  await expect(device.prompt(1)).toHaveText('[*]:');
   await device.select(1);
   await device.page.keyboard.press('d');
   await device.page.keyboard.press('d');
   await expect(device.rows).toHaveCount(1);
   expect(changes).toEqual(['POST 200']);
+  await notebook.release();
+  await expect(device.rows).toHaveCount(0, POLL);
+  await expect(device.prompt(0)).toHaveText('[1]:');
   await device.close();
 });
 

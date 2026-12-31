@@ -22,7 +22,7 @@ const old = (source: string) => ({
   outputs: [{ output_type: 'stream', name: 'stdout', text: 'old\n' }]
 });
 
-test('a cell that waits keeps what it shows, and says that it waits', async ({
+test('a waiting cell shows a star on both pages and keeps its old output', async ({
   browser,
   notebook
 }) => {
@@ -39,13 +39,18 @@ test('a cell that waits keeps what it shows, and says that it waits', async ({
     page: d.page
   }))) {
     await expect(status).toHaveText('Queued (2)', POLL);
-    await expect(prompt).toHaveText('[7]:');
+    await expect(status).toHaveClass(/jp-mod-queued/);
+    await expect(prompt).toHaveText('[*]:');
     await expect(output).toContainText('old');
     await expect(page.locator('.jp-RunQueue-statusItem')).toHaveText(
       'Run Queue: 1 running, 5 queued'
     );
   }
   await expect(device.prompt(0)).toHaveText('[*]:');
+  await device.page.evaluate(async () => {
+    await (window as any).jupyterapp.commands.execute('docmanager:save');
+  });
+  expect((await notebook.cells())[1].execution_count).toBe(7);
 
   await notebook.release();
   await expect.poll(() => notebook.ran(), POLL).toBe('ABCABC');
@@ -60,6 +65,46 @@ test('a cell that waits keeps what it shows, and says that it waits', async ({
     await expect(device.output(index)).not.toContainText('old');
   }
   await Promise.all([device.close(), other.close()]);
+});
+
+test('a waiting cell scrolled into view after reopening shows its star', async ({
+  browser,
+  notebook
+}) => {
+  const cells: Record<string, string | object> = { A: gate('A') };
+  for (let i = 1; i < 60; i++) {
+    cells[`cell-${i}`] = '1 + 1';
+  }
+  cells.last = old(mark('last'));
+  await notebook.create(cells);
+  const first = await Device.open(browser, notebook);
+  await first.runAll();
+  await expect(first.page.locator('.jp-RunQueue-statusItem')).toHaveText(
+    'Run Queue: 1 running, 60 queued',
+    POLL
+  );
+  await first.close();
+
+  const second = await Device.open(browser, notebook);
+  await expect(second.status(1)).toHaveText('Queued', POLL);
+  await second.page.evaluate(async () => {
+    const { content } = (window as any).jupyterapp.shell.currentWidget;
+    await content.scrollToItem(content.widgets.length - 1);
+  });
+  const last = second.page.locator('.jp-Notebook .jp-CodeCell').last();
+  await expect(last).toContainText('out-last');
+  await expect(last.locator('.jp-RunQueue-status')).toHaveText('Queued');
+  await expect(last.locator('.jp-InputPrompt')).toHaveText('[*]:');
+  await second.command('run-queue:stop-after-current');
+  await expect(last.locator('.jp-InputPrompt')).toHaveText('[7]:');
+  await expect(last.locator('.jp-Cell-outputArea')).toContainText('old');
+  await notebook.release();
+  await expect(second.page.locator('.jp-RunQueue-statusItem')).toHaveText(
+    '',
+    POLL
+  );
+  expect(await notebook.ran()).toBe('A');
+  await second.close();
 });
 
 test('a page knows that a run came, whatever was cleared of it', async ({
@@ -469,6 +514,8 @@ test('cells asked for without the network are sent when it is back', async ({
   await device.disconnect();
   await device.runAll();
   await expect(device.status(0)).toHaveText('Sending…');
+  await expect(device.status(0)).not.toHaveClass(/jp-mod-queued/);
+  await expect(device.prompt(0)).toHaveText('[ ]:');
   await expect(
     device.page
       .locator('.Toastify__toast')

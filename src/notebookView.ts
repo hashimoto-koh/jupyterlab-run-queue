@@ -84,8 +84,8 @@ interface IMissing {
 /**
  * Shows the run queue in the cells of a notebook.
  *
- * What it adds is in elements of its own: the prompt, the execution count and
- * the outputs stay those of the notebook. The outputs are written by the
+ * Waiting changes only the displayed input prompt. The execution count and
+ * outputs stay those of the notebook. The outputs are written by the
  * server into the shared document, and by nobody else. Only a notebook that is
  * not shared gets them from this page.
  */
@@ -161,6 +161,7 @@ export class NotebookView {
       }
       const state = states.get(id);
       const edit = state ? this._edits.stateOf(cell.model.sharedModel) : null;
+      this._drawPrompt(cell, !!state?.queued);
       this._drawStatus(cell, statusOf(cell, state, edit));
       this._drawNotes(cell, id, state?.active ?? null);
       this._drawInput(cell, id, state?.active ?? null);
@@ -188,6 +189,7 @@ export class NotebookView {
       sharedModel.changed.disconnect(look);
       cell.disposed.disconnect(unwatch);
       this._watched.delete(cell);
+      this._drawPrompt(cell, false);
     };
     this._watched.set(cell, unwatch);
     sharedModel.changed.connect(look);
@@ -196,13 +198,44 @@ export class NotebookView {
 
   // -- what is shown
 
-  private _drawStatus(cell: CodeCell, text: string): void {
+  // Change the display only, leaving the shared execution state alone.
+  // Restore from the live model: a prior run may have finished while waiting.
+  private _drawPrompt(cell: CodeCell, queued: boolean): void {
+    if (cell.isDisposed) {
+      return;
+    }
+    if (!queued) {
+      if (this._queuedPrompts.delete(cell) && cell.inputArea) {
+        const { executionState, executionCount } = cell.model;
+        cell.inputArea.setPrompt(
+          executionState === 'running' ? '*' : String(executionCount ?? '')
+        );
+      }
+      return;
+    }
+    const area = cell.inputArea;
+    if (!area && !this._queuedPrompts.has(cell)) {
+      // A windowed notebook creates the editor only when scrolled into view.
+      void cell.ready.then(() => {
+        if (this._queuedPrompts.has(cell) && !cell.isDisposed) {
+          this._drawPrompt(cell, true);
+        }
+      });
+    }
+    this._queuedPrompts.add(cell);
+    if (area && area.promptNode.textContent !== '[*]:') {
+      area.setPrompt('*');
+    }
+  }
+
+  private _drawStatus(cell: CodeCell, { text, queued }: ICellStatus): void {
     let element = childOf(cell, STATUS_CLASS);
     if (!element && text) {
       element = document.createElement('div');
       element.className = STATUS_CLASS;
       cell.node.appendChild(element);
     }
+    element?.classList.toggle('jp-mod-queued', !!queued);
     if (element && element.textContent !== text) {
       element.textContent = text;
     }
@@ -921,6 +954,7 @@ export class NotebookView {
   private _timer: ReturnType<typeof setTimeout> | undefined;
   /** The cells whose changes are followed, and how to stop. */
   private _watched = new Map<CodeCell, () => void>();
+  private _queuedPrompts = new WeakSet<CodeCell>();
   private _prompts = new Map<string, IPrompt>();
   private _followed = new Set<string>();
   /** By request, until it ends. */
@@ -953,29 +987,38 @@ export class NotebookView {
   >();
 }
 
+interface ICellStatus {
+  text: string;
+  queued?: boolean;
+}
+
 /** What the queue says of a cell, in a few words. */
 export function statusOf(
   cell: CodeCell,
   state: ICellInQueue | undefined,
   edit: EditState | null = null
-): string {
+): ICellStatus {
   if (!state) {
-    return '';
+    return { text: '' };
   }
   if (state.active?.state === 'waiting_input') {
-    return 'Waiting for input';
+    return { text: 'Waiting for input' };
   }
   if (state.sending) {
-    return state.sending === 'sending' ? 'Sending…' : 'Not confirmed';
+    return { text: state.sending === 'sending' ? 'Sending…' : 'Not confirmed' };
   }
   if (state.queued > 0) {
     const queued = state.queued > 1 ? `Queued (${state.queued})` : 'Queued';
-    return edit ? `${queued}, ${EDIT_STATES[edit]}` : queued;
+    return {
+      queued: true,
+      text: edit ? `${queued}, ${EDIT_STATES[edit]}` : queued
+    };
   }
   // Its prompt says it, unless the page did not hear of it.
-  return state.active && cell.model.executionState !== 'running'
-    ? 'Running'
-    : '';
+  return {
+    text:
+      state.active && cell.model.executionState !== 'running' ? 'Running' : ''
+  };
 }
 
 function childOf(cell: CodeCell, name: string): HTMLElement | null {

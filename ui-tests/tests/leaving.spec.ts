@@ -165,8 +165,9 @@ test('cells that wait can be moved, and their notebook renamed', async ({
   await expect(device.cell(2)).toContainText("'B'");
   for (const index of [1, 2, 3]) {
     await expect(device.status(index)).toHaveText('Queued');
+    await expect(device.prompt(index)).toHaveText('[*]:');
   }
-  await expect(device.prompt(2)).toHaveText('[7]:');
+  await expect(device.output(2)).toContainText('old');
   // The one that runs goes; what it did has no place to show.
   await device.select(0);
   await device.command('notebook:delete-cell');

@@ -181,6 +181,60 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+describe('waiting prompts', () => {
+  beforeEach(() => open(true, { outputs: [print('previous')], count: 7 }));
+
+  it('shows a star without changing the model, then restores the live count', async () => {
+    const state = { queued: 2, active: null, sending: null };
+    jest.spyOn(queue, 'cells').mockReturnValue(new Map([['A', state]]));
+    const draw = async () => {
+      panel.content.modelContentChanged.emit();
+      await settle(40);
+    };
+    await draw();
+    const prompt = cell.inputArea!.promptNode;
+    const status = cell.node.querySelector('.jp-RunQueue-status')!;
+    expect(prompt.textContent).toBe('[*]:');
+    expect(status.textContent).toBe('Queued (2)');
+    expect(status.classList.contains('jp-mod-queued')).toBe(true);
+    expect(shows()).toEqual(['previous', 7, 'idle']);
+    shared.execution_count = 8;
+    cell.inputArea!.setPrompt('8');
+    state.queued = 1;
+    await draw();
+    expect(prompt.textContent).toBe('[*]:');
+    state.queued = 0;
+    await draw();
+    expect(prompt.textContent).toBe('[8]:');
+    expect(status.classList.contains('jp-mod-queued')).toBe(false);
+    expect(shows()).toEqual(['previous', 8, 'idle']);
+  });
+
+  it('waits for the editor of an offscreen cell and keeps a real run starred', async () => {
+    const area = cell.inputArea!;
+    let ready!: () => void;
+    Object.defineProperty(cell, 'ready', {
+      value: new Promise<void>(resolve => (ready = resolve))
+    });
+    Object.defineProperty(cell, 'inputArea', {
+      value: null,
+      configurable: true
+    });
+    const state = { queued: 1, active: null, sending: null };
+    jest.spyOn(queue, 'cells').mockReturnValue(new Map([['A', state]]));
+    panel.content.modelContentChanged.emit();
+    await settle(40);
+    Object.defineProperty(cell, 'inputArea', { value: area });
+    ready();
+    await settle(40);
+    expect(area.promptNode.textContent).toBe('[*]:');
+    state.queued = 0;
+    shared.executionState = 'running';
+    await settle(40);
+    expect(area.promptNode.textContent).toBe('[*]:');
+  });
+});
+
 describe('a shared notebook', () => {
   beforeEach(() => open(true));
 

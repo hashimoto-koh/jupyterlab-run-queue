@@ -14,11 +14,18 @@ export function fakeCell(sharedModel: ISharedCodeCell): CodeCell {
   const model = new CodeCellModel({ sharedModel });
   const made = Object.create(CodeCell.prototype);
   const node = document.createElement('div');
+  const promptNode = document.createElement('div');
   for (const [name, value] of Object.entries({
     model,
     node,
     isDisposed: false,
     readOnly: false,
+    inputArea: {
+      promptNode,
+      setPrompt: (value: string) => {
+        promptNode.textContent = `[${value || ' '}]:`;
+      }
+    },
     outputArea: { model: model.outputs },
     toggleClass: () => false,
     disposed: new Signal<any, void>(made)

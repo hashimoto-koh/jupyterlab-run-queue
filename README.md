@@ -199,8 +199,9 @@ Run cells as usual: **Run All**, a selection, Shift+Enter several times in a row
 - **When the page can be closed.** The status bar shows `Run Queue:` with the cells that run and
   wait. While it says *being sent*, the server does not have every cell yet, and closing the page
   asks for a confirmation. After that the cells run without it.
-- **Waiting cells** are marked *Queued*, and keep their previous outputs and number until they
-  start.
+- **Waiting cells** show `[*]` and a blue *Queued* badge with a clock. Their previous
+  outputs and execution counts stay in the notebook until execution starts. Removing a
+  waiting cell from the queue reveals its previous number or an empty prompt.
 - **When the server does not answer**, the cells are sent again with the same id until it does, and
   are queued once. The server refuses an id older than `epoch_lifetime`; the page then looks for the
   cells in the queue and the results. What is run next waits, until the answer is known or you choose
