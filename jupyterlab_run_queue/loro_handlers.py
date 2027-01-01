@@ -28,9 +28,6 @@ from loro import ID
 if t.TYPE_CHECKING:
     from jupyterlab_run_queue.loro_service import LoroRoomService
 
-# A snapshot is one frame, and a notebook's outputs can be large.
-MAX_MESSAGE_SIZE = 256 * 1024 * 1024
-
 
 def room_websocket_handler(service: LoroRoomService) -> type:
     """The WebSocket handler class of the service's rooms.
@@ -46,7 +43,8 @@ def room_websocket_handler(service: LoroRoomService) -> type:
 
         @property
         def max_message_size(self) -> int:
-            return MAX_MESSAGE_SIZE
+            # One incoming edit can carry the same media as an outgoing snapshot.
+            return service.server.max_queued_bytes
 
         @ws_authenticated
         async def get(self, *args: t.Any, **kwargs: t.Any) -> None:
@@ -61,6 +59,14 @@ def room_websocket_handler(service: LoroRoomService) -> type:
                 await super().open(*args, **kwargs)
             except IndexUnavailableError:
                 self.close(1013, "Notebook index busy")
+                return
+            if self.room_connection is not None and self.ws_connection is not None:
+                # Tornado buffers each frame before delivery and can read ahead
+                # by one chunk. Only adjust this admitted room's upgraded stream.
+                stream = self.ws_connection.stream
+                stream.max_buffer_size = max(
+                    stream.max_buffer_size, self.max_message_size + stream.read_chunk_size
+                )
 
         def log_exception(self, typ: t.Any, value: t.Any, tb: t.Any) -> None:
             # Tornado's log has the address of the request, token included.
@@ -170,4 +176,6 @@ class LoroSessionHandler(APIHandler):
 
 def _log_failed_preload(task: asyncio.Future) -> None:
     if not task.cancelled() and task.exception() is not None:
-        get_logger().warning("Loading a room ahead of its first connection failed: %s", task.exception())
+        get_logger().warning(
+            "Loading a room ahead of its first connection failed: %s", task.exception()
+        )

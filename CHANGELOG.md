@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.0.0+6
 
+- Raise the Loro send queue limit from 64 MiB per connection and the incoming
+  WebSocket limit from 256 MiB per message to 1 GiB each. Report oversized
+  initial snapshots instead of reconnecting indefinitely.
+- Avoid a file load error when closing a notebook during initial sync.
 - Clear the unsaved dot after a successful manual save even when another
   extension has reordered the notebook tab's CSS classes.
 

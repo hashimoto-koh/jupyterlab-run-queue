@@ -48,10 +48,9 @@ Notebook saving → Manual save** and restart Jupyter Server. See
 ### Update an existing installation
 
 To upgrade to a newer package version, add `--upgrade` to the install command.
-The branch can also receive fixes without a version change. For example, the
-fix for the unsaved dot on notebook tabs came **after** the `v1.0.0+5` tag,
-but both builds report `1.0.0+5`. If you already have that version and its
-dependencies, use this command to reinstall just the extension from the branch.
+The branch can also receive fixes without a version change. If you already
+have the current version and its dependencies, use this command to reinstall
+just the extension from the branch.
 
 ```bash
 pip install --force-reinstall --no-deps "git+https://github.com/hashimoto-koh/jupyterlab-run-queue.git@feat/server-side-run-queue"
@@ -67,7 +66,7 @@ directory containing your wheel, using its actual filename. For fixes made
 after a tag, use a wheel built from the updated branch.
 
 ```bash
-pip install ./jupyterlab_run_queue-1.0.0+5-py3-none-any.whl
+pip install ./jupyterlab_run_queue-1.0.0+6-py3-none-any.whl
 ```
 
 ### From a local checkout
@@ -720,6 +719,32 @@ data directory (`jupyter --data-dir`).
 
 ## Troubleshoot
 
+### A large notebook keeps loading
+
+Loro sends the initial notebook snapshot in one WebSocket message. With
+large outputs, the snapshot can be twice the size of the `.ipynb` file.
+Older builds could hit the 64 MiB send queue limit and reconnect repeatedly
+with `1013 too slow`. Closing the tab could then show
+`the provider was disposed before the room synced`.
+
+After updating, [restart Jupyter Server and reload JupyterLab](#after-installation).
+The server can now queue up to 1 GiB per Loro connection, including the
+message that completes the sync. It also accepts up to 1 GiB per incoming
+WebSocket message, for example when pasting cells with large outputs. The
+server allocates space as needed. These limits apply only to Loro notebook
+connections. A proxy or client may impose a lower limit.
+
+In a local test, a 393 MiB notebook with a video and 126 PNG images sent
+about 785 MiB on first sync. The server process peaked at about 5 GiB of
+RAM and the browser needed several more GiB. Allow extra memory when
+opening several large notebooks at once. The size of the snapshot depends
+on the outputs and edit history, so there is no fixed file size cutoff.
+
+If you see **Notebook snapshot too large to sync**,
+keep the original file and try opening a copy with large outputs removed.
+If you have a [recovery draft](#manual-save-and-recovery-drafts), the file
+on disk may be missing unsaved edits.
+
 ### The unsaved dot stays after Save
 
 Check the line below the notebook toolbar. **Draft · Manual save** means the
@@ -729,7 +754,7 @@ JupyterLab, keep the page open and [protect your edits](#manual-save-and-recover
 If the line says **Manual save** and you have confirmed that the file contains
 your changes, reload the affected tab with **Ctrl+Shift+R** or **Cmd+Shift+R**
 on macOS. A tab left open during a server restart can keep running the old
-frontend. If you installed the `v1.0.0+5` tag, [update from the branch](#update-an-existing-installation)
+frontend. [Upgrade to 1.0.0+6 or later](#update-an-existing-installation)
 to get the fix for tabs customized by other extensions.
 
 ### A notebook opens as text

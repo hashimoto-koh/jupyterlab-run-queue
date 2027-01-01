@@ -131,11 +131,23 @@ export class LoroContentProvider implements IContentProvider {
       });
     const [initial, provider] = await Promise.all([
       metadata(),
-      open.provider.then(async provider => {
-        await provider.ready;
-        return provider;
-      })
+      open.provider
+        .then(async provider => {
+          await provider.ready;
+          return provider;
+        })
+        .catch(error => {
+          // Closing the last view disposes the shared model and rejects ready.
+          // The disposed context ignores the result, but still reports errors.
+          if (open.notebook.isDisposed && options?.content !== false) {
+            return null;
+          }
+          throw error;
+        })
     ]);
+    if (!provider) {
+      return { ...initial, content: null, writable: false };
+    }
     let model = initial;
     // Context asks for the hash before comparing disk and client versions.
     // A matching room write is our own save. Preserve genuine conflicts.

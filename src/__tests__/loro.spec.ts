@@ -635,6 +635,23 @@ describe('the Loro content provider', () => {
     expect((await provider.providerOf(shared))!.synced).toBe(true);
   });
 
+  it('closing a tab during initial sync cancels the load without a file error', async () => {
+    const { provider } = contentProvider();
+    const shared = provider.sharedModelFactory.createNew({
+      path: 'closing.ipynb',
+      format: 'json',
+      contentType: 'notebook'
+    }) as unknown as LoroNotebook;
+    const loading = provider.get('closing.ipynb', { content: true });
+    const room = (await provider.providerOf(shared))!;
+    expect(room.synced).toBe(false);
+    shared.dispose();
+    await expect(loading).resolves.toMatchObject({
+      content: null,
+      writable: false
+    });
+  });
+
   it('a notebook the server has no room for fails to open', async () => {
     const { provider } = contentProvider();
     provider.sharedModelFactory.createNew({

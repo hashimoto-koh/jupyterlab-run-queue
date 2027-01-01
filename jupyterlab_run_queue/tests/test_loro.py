@@ -12,7 +12,6 @@ import nbformat
 import pytest
 from jupyter_client.kernelspec import NATIVE_KERNEL_NAME
 from jupyter_server.auth import Authorizer
-from loro import LoroDoc
 from loro_sync.client import RoomClient, RoomError, RoomRefused
 from loro_sync.kinds.notebook import NotebookHandler
 from nbmodel import NotebookModel
@@ -25,6 +24,7 @@ from jupyterlab_run_queue.tests.test_handlers import (
     pending_kernel_is_ready,  # noqa: F401 - fixture
     wait_for_request,
 )
+from loro import LoroDoc
 
 # What the test authorizer lets the user do with contents.
 _ALLOWED = {"read": True, "write": True}
@@ -280,6 +280,41 @@ async def test_websocket_needs_jupyter_authentication(
         assert client.access == "update"
 
 
+async def test_large_notebook_sync_limits(write_notebook, open_session, connect, service):
+    write_notebook(_notebook())
+    room_id = (await open_session())["roomId"]
+    async with connect(room_id):
+        (connection,) = service.server.connections()
+        socket = connection.request.context.ws_connection
+        assert service.server.max_queued_bytes == 1024**3
+        assert socket.params.max_message_size == 1024**3
+        # A single unfragmented message must also fit Tornado's read buffer.
+        assert socket.stream.max_buffer_size >= socket.params.max_message_size
+
+
+async def test_oversized_snapshot_stops_retries_without_changing_the_file(
+    write_notebook, open_session, connect, service
+):
+    # Scale the limit down instead of allocating hundreds of MiB in CI.
+    path = write_notebook(_notebook())
+    original = path.read_bytes()
+    room_id = (await open_session())["roomId"]
+    server = service.server
+    room = await server.open_room("notebook", room_id)
+    # The snapshot fits by itself, but the final SYNC_DONE would overflow.
+    required = len(room._snapshot()) + 1 + len(room.version())
+    server.max_queued_bytes = required - 1
+    with pytest.raises(RoomRefused, match="snapshot too large") as refused:
+        await connect(room_id).connect()
+    assert refused.value.code == 4003
+    assert server.connections() == []
+    assert path.read_bytes() == original
+
+    server.max_queued_bytes = required
+    async with connect(room_id) as client:
+        assert _ids(NotebookModel(client.doc)) == ["title", "first", "second"]
+
+
 async def test_websocket_writer_updates_and_reader_views(
     write_notebook, open_session, connect, service, allowed
 ):
@@ -408,7 +443,9 @@ async def test_cold_load_takes_the_snapshot_and_its_history(
     async with connect(room_id, doc=doc) as client:
         await client.flush()
         room = service.server.get_room("notebook", room_id)
-        await eventually(lambda: NotebookModel(room.doc).get_cell_source("title") == "# Offline title")
+        await eventually(
+            lambda: NotebookModel(room.doc).get_cell_source("title") == "# Offline title"
+        )
         assert _ids(NotebookModel(room.doc)) == ["title", "first", "second"]
         assert _ids(NotebookModel(client.doc)) == ["title", "first", "second"]
         assert NotebookModel(client.doc).get_cell_source("second") == "b = 20"
@@ -601,7 +638,9 @@ async def test_two_clients_see_the_outputs_of_a_server_side_execution(
             kernel["id"],
             "execute",
             method="POST",
-            body=json.dumps({"code": snippet, "metadata": {"cell_id": "run", "document_id": room_id}}),
+            body=json.dumps(
+                {"code": snippet, "metadata": {"cell_id": "run", "document_id": room_id}}
+            ),
             timeout=2 * TEST_TIMEOUT,
         )
         assert response.code == 200

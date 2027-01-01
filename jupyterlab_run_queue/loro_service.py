@@ -25,6 +25,7 @@ from loro_sync.kinds.notebook import NotebookHandler
 from loro_sync.protocol import (
     ACCESS_UPDATE,
     ACCESS_VIEW,
+    CLOSE_REFUSED,
     KIND_NOTEBOOK,
     SYNC_REQUEST,
     encode_error,
@@ -67,6 +68,10 @@ from loro import ID, Frontiers, LoroList, LoroMap, LoroText, Ordering, VersionVe
 
 #: Origin of the commits the server makes for an execution.
 SERVER_ORIGIN = "jupyterlab-run-queue"
+
+# Loro sends the current state and its history in one frame. Embedded media
+# can make a 400 MiB notebook require about 800 MiB in the outbound queue.
+LORO_SEND_QUEUE_BYTES = 1024**3
 
 #: Seconds between two looks at the file of a notebook that was just saved.
 SAVE_CHECK = 1.0
@@ -446,16 +451,25 @@ class NotebookRoomServer(RoomServer):
     def receive(self, connection: Connection, frame: bytes) -> None:
         if connection.closed:
             return
-        if (
-            isinstance(frame, bytes)
-            and frame
-            and frame[0] == SYNC_REQUEST
-            and self._needs_reload(connection.room, frame[1:])
-        ):
-            # End synchronously so the very next frame cannot replay an edit.
-            connection.room._detach(connection)
-            connection._end(4003, RELOAD_REBUILT, drop_queued=True)
-            return
+        if isinstance(frame, bytes) and frame and frame[0] == SYNC_REQUEST:
+            room = connection.room
+            if self._needs_reload(room, frame[1:]):
+                # End synchronously so the very next frame cannot replay an edit.
+                room._detach(connection)
+                connection._end(CLOSE_REFUSED, RELOAD_REBUILT, drop_queued=True)
+                return
+            if is_empty_version(frame[1:]):
+                # The room caches this frame. The snapshot and SYNC_DONE must
+                # both fit before the writer can drain either of them.
+                size = len(room._snapshot()) + 1 + len(room.version())
+                if size > self.max_queued_bytes:
+                    room._detach(connection)
+                    connection._end(
+                        CLOSE_REFUSED,
+                        "Notebook snapshot too large to sync. Try a copy with fewer outputs.",
+                        drop_queued=True,
+                    )
+                    return
         if self.history is None or not self.history.receive(connection, frame):
             super().receive(connection, frame)
 
@@ -665,6 +679,7 @@ class LoroRoomService:
         self.server = NotebookRoomServer(
             self.store,
             admit=self._admit,
+            max_queued_bytes=LORO_SEND_QUEUE_BYTES,
             output_flush_interval=output_flush_interval,
             autosave_delay=save_delay,
             autosave_max_delay=max(10 * save_delay, save_delay),
